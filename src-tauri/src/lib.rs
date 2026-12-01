@@ -3,6 +3,7 @@ pub mod monitor;
 
 use crate::gateway::{start_gateway_server, AppState};
 use crate::monitor::controls::SingleInstanceLock;
+use crate::monitor::errors::AppError;
 use crate::monitor::{ChainHopAction, MonitorSnapshot, UpsertProviderInput};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, RunEvent, State};
@@ -17,8 +18,11 @@ fn get_monitor_snapshot(state: State<'_, Arc<AppState>>) -> MonitorSnapshot {
 fn upsert_provider(
     state: State<'_, Arc<AppState>>,
     input: UpsertProviderInput,
-) -> Result<MonitorSnapshot, String> {
-    state.providers.upsert(input)?;
+) -> Result<MonitorSnapshot, AppError> {
+    state
+        .providers
+        .upsert(input)
+        .map_err(|raw| AppError::from_provider_error(&raw))?;
     Ok(state.broadcast_now())
 }
 
@@ -39,8 +43,11 @@ fn set_process_stopped(
     state: State<'_, Arc<AppState>>,
     pid: u32,
     stopped: bool,
-) -> Result<MonitorSnapshot, String> {
-    state.os_probe.set_process_stopped(pid, stopped)?;
+) -> Result<MonitorSnapshot, AppError> {
+    state
+        .os_probe
+        .set_process_stopped(pid, stopped)
+        .map_err(|raw| AppError::from_process_error(Some(pid), stopped, &raw))?;
     if !stopped {
         state.clear_auto_frozen_for_pid(pid);
     }
@@ -57,7 +64,7 @@ fn clear_traffic_records(state: State<'_, Arc<AppState>>) -> MonitorSnapshot {
 fn control_chain_hop(
     state: State<'_, Arc<AppState>>,
     action: ChainHopAction,
-) -> Result<MonitorSnapshot, String> {
+) -> Result<MonitorSnapshot, AppError> {
     state.control_chain_hop(action)
 }
 
@@ -75,11 +82,11 @@ fn set_burst_fuse_config(
 async fn probe_docker_connections(
     state: State<'_, Arc<AppState>>,
     container_ids: Option<Vec<String>>,
-) -> Result<MonitorSnapshot, String> {
+) -> Result<MonitorSnapshot, AppError> {
     let app_state = state.inner().clone();
     tokio::task::spawn_blocking(move || app_state.probe_docker_connections(container_ids))
         .await
-        .map_err(|err| format!("Docker probe task failed: {}", err))?
+        .map_err(|err| AppError::internal("探测容器连接任务意外中断。", err.to_string()))?
 }
 
 async fn wait_for_termination_signal() {

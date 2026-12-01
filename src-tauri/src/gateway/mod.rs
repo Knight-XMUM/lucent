@@ -2,14 +2,16 @@ use crate::monitor::controls::{
     ControlJournal, DisconnectedNetworkRecord, PausedContainerRecord,
 };
 use crate::monitor::docker_probe::DockerProbe;
+use crate::monitor::errors::AppError;
 use crate::monitor::net_rates::NetRateCollector;
 use crate::monitor::os_probe::{extract_port_from_addr, OsProbe};
 use crate::monitor::providers::{extract_host_from_url, is_self_loop_url, ProviderRegistry};
 use crate::monitor::{
     has_secret_flag, inspect_payload_all, now_ms, ApiTrafficRecord, AppGroupNode,
     AutoFrozenTarget, BurstTracker, ChainHopAction, ChainHopActionKind, ConnectionEdge,
-    EndpointNode, HopKind, MonitorSnapshot, NetworkInterfaceStat, PeerRouteInfo, ProcessNode,
-    TrafficStore, TransportVia, UpsertProviderInput, DEFAULT_AUTO_RESUME_SECS, LISTEN_ADDR,
+    EndpointNode, HopKind, MonitorSnapshot, NetworkInterfaceStat, PeerRouteInfo,
+    PlatformCapabilities, ProcessNode, ProtocolKind, TrafficStore, TransportVia,
+    UpsertProviderInput, DEFAULT_AUTO_RESUME_SECS, LISTEN_ADDR,
 };
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Request, State};
@@ -410,17 +412,23 @@ impl AppState {
 
     /// Execute a single-hop or whole-pipeline control action (`processStop`, `dockerPause`, `dockerNetDisconnect`,
     /// `routerBlockTarget`, `blockWholePipeline`).
-    pub fn control_chain_hop(&self, action: ChainHopAction) -> Result<MonitorSnapshot, String> {
+    pub fn control_chain_hop(&self, action: ChainHopAction) -> Result<MonitorSnapshot, AppError> {
         match action.kind {
             ChainHopActionKind::ProcessStop => {
                 let raw = action
                     .target_id
                     .strip_prefix("pid:")
                     .unwrap_or(&action.target_id);
-                let pid: u32 = raw
-                    .parse()
-                    .map_err(|_| format!("Invalid PID target: {}", action.target_id))?;
-                self.os_probe.set_process_stopped(pid, action.enable)?;
+                let pid: u32 = raw.parse().map_err(|_| {
+                    AppError::from_process_error(
+                        None,
+                        action.enable,
+                        &format!("Invalid PID target: {}", action.target_id),
+                    )
+                })?;
+                self.os_probe
+                    .set_process_stopped(pid, action.enable)
+                    .map_err(|err| AppError::from_process_error(Some(pid), action.enable, &err))?;
                 if !action.enable {
                     if let Some(ref gid) = action.app_group_id {
                         if let Ok(mut b) = self.burst_tracker.write() {
@@ -432,8 +440,10 @@ impl AppState {
                 }
             }
             ChainHopActionKind::DockerPause => {
+                let label = if action.enable { "暂停容器" } else { "恢复容器" };
                 self.docker_probe
-                    .pause_container(&action.target_id, action.enable)?;
+                    .pause_container(&action.target_id, action.enable)
+                    .map_err(|err| AppError::from_docker_error(label, &err))?;
                 if !action.enable {
                     if let Some(ref gid) = action.app_group_id {
                         if let Ok(mut b) = self.burst_tracker.write() {
@@ -443,8 +453,14 @@ impl AppState {
                 }
             }
             ChainHopActionKind::DockerNetDisconnect => {
+                let label = if action.enable {
+                    "断开容器网络"
+                } else {
+                    "恢复容器网络"
+                };
                 self.docker_probe
-                    .set_network_disconnected(&action.target_id, action.enable)?;
+                    .set_network_disconnected(&action.target_id, action.enable)
+                    .map_err(|err| AppError::from_docker_error(label, &err))?;
             }
             ChainHopActionKind::RouterBlockTarget => {
                 self.set_target_blocked(&action.target_id, action.enable);
@@ -470,9 +486,11 @@ impl AppState {
                 });
 
                 let Some(block) = target_block else {
-                    return Err(format!(
-                        "No matching pipeline block found for target '{}'",
-                        action.target_id
+                    return Err(AppError::new(
+                        "PIPELINE_NOT_FOUND",
+                        "未找到对应的活跃链路，可能该连接刚刚已断开。",
+                        "请刷新界面查看当前活跃连接后再试。",
+                        format!("No matching pipeline block found for target '{}'", action.target_id),
                     ));
                 };
 
@@ -488,7 +506,10 @@ impl AppState {
                         None
                     }
                 }) {
-                    self.docker_probe.pause_container(cid, action.enable)?;
+                    let label = if action.enable { "暂停容器" } else { "恢复容器" };
+                    self.docker_probe
+                        .pause_container(cid, action.enable)
+                        .map_err(|err| AppError::from_docker_error(label, &err))?;
                 } else if let Some(target) = block
                     .hops
                     .iter()
@@ -517,7 +538,9 @@ impl AppState {
                         None
                     }
                 }) {
-                    self.os_probe.set_process_stopped(pid, action.enable)?;
+                    self.os_probe
+                        .set_process_stopped(pid, action.enable)
+                        .map_err(|err| AppError::from_process_error(Some(pid), action.enable, &err))?;
                 } else if let Some(pid) = block.hops.iter().find_map(|h| {
                     if h.kind == HopKind::HostProcess {
                         h.pid
@@ -525,11 +548,15 @@ impl AppState {
                         None
                     }
                 }) {
-                    self.os_probe.set_process_stopped(pid, action.enable)?;
+                    self.os_probe
+                        .set_process_stopped(pid, action.enable)
+                        .map_err(|err| AppError::from_process_error(Some(pid), action.enable, &err))?;
                 } else {
-                    return Err(format!(
-                        "Pipeline block '{}' has no controllable hop",
-                        block.id
+                    return Err(AppError::new(
+                        "PIPELINE_NO_CONTROLLABLE_HOP",
+                        "该条链路当前没有可执行阻断或暂停的控制节点。",
+                        "请稍等请求发出后再试，或在下钻视图中单独操作具体进程。",
+                        format!("Pipeline block '{}' has no controllable hop", block.id),
                     ));
                 }
 
@@ -681,9 +708,10 @@ impl AppState {
     pub fn probe_docker_connections(
         &self,
         container_ids: Option<Vec<String>>,
-    ) -> Result<MonitorSnapshot, String> {
+    ) -> Result<MonitorSnapshot, AppError> {
         self.docker_probe
-            .probe_container_tcp_on_demand(container_ids.as_deref())?;
+            .probe_container_tcp_on_demand(container_ids.as_deref())
+            .map_err(|err| AppError::from_docker_error("探测容器连接", &err))?;
         Ok(self.refresh_os_sync())
     }
 
@@ -803,6 +831,7 @@ impl AppState {
             burst_threshold_mb,
             auto_freeze_on_burst,
             auto_resume_secs,
+            capabilities: PlatformCapabilities::current(),
             app_groups,
             interface_stats,
             processes,
@@ -1027,6 +1056,65 @@ impl Drop for AppState {
     }
 }
 
+fn admin_error_response(status: StatusCode, err: AppError) -> Response {
+    let mut resp = (status, Json(&err)).into_response();
+    if let Ok(val) = HeaderValue::from_str(&err.code) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-lucent-error-code"), val);
+    }
+    resp
+}
+
+/// Format a Lucent-generated proxy error according to the provider's wire protocol
+/// (OpenAI / Anthropic / Ollama / Custom) and attach `x-lucent-error-code`.
+/// Upstream 4xx/5xx responses are never passed through this function and remain verbatim.
+pub fn protocol_error_response(
+    protocol: ProtocolKind,
+    status: StatusCode,
+    err: &AppError,
+) -> Response {
+    let client_msg = err.client_summary();
+    let payload = match protocol {
+        ProtocolKind::Anthropic => serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "lucent_error",
+                "message": client_msg,
+            }
+        }),
+        ProtocolKind::Ollama => serde_json::json!({
+            "error": client_msg,
+        }),
+        ProtocolKind::Openai | ProtocolKind::Custom => serde_json::json!({
+            "error": {
+                "message": client_msg,
+                "type": "lucent_error",
+                "code": err.code,
+            }
+        }),
+    };
+    let mut resp = (status, Json(payload)).into_response();
+    if let Ok(val) = HeaderValue::from_str(&err.code) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-lucent-error-code"), val);
+    }
+    resp
+}
+
+fn infer_protocol_from_request(uri: &Uri, headers: &HeaderMap) -> ProtocolKind {
+    let path = uri.path();
+    if headers.contains_key("anthropic-version")
+        || headers.contains_key("x-api-key")
+        || path.contains("/messages")
+    {
+        ProtocolKind::Anthropic
+    } else if path.starts_with("/api/") {
+        ProtocolKind::Ollama
+    } else {
+        ProtocolKind::Openai
+    }
+}
+
 /// Strict authentication, Host, and Origin guard for `/_monitor/*` HTTP admin endpoints.
 async fn monitor_admin_guard(
     State(state): State<Arc<AppState>>,
@@ -1035,11 +1123,7 @@ async fn monitor_admin_guard(
 ) -> Response {
     let listen_addr = state.actual_listen_addr();
     let Some(port) = extract_port_from_addr(&listen_addr) else {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Forbidden host header" })),
-        )
-            .into_response();
+        return admin_error_response(StatusCode::FORBIDDEN, AppError::admin_host_forbidden());
     };
 
     // 1. Strict Host header check (DNS-rebinding defense)
@@ -1059,11 +1143,7 @@ async fn monitor_admin_guard(
         .unwrap_or(false);
 
     if !host_ok {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Forbidden host header" })),
-        )
-            .into_response();
+        return admin_error_response(StatusCode::FORBIDDEN, AppError::admin_host_forbidden());
     }
 
     // 2. Strict Origin check when Origin header is present (CSRF defense)
@@ -1085,11 +1165,7 @@ async fn monitor_admin_guard(
             })
             .unwrap_or(false);
         if !origin_ok {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "Forbidden origin header" })),
-            )
-                .into_response();
+            return admin_error_response(StatusCode::FORBIDDEN, AppError::admin_origin_forbidden());
         }
     }
 
@@ -1119,17 +1195,12 @@ async fn monitor_admin_guard(
         .unwrap_or(false);
 
     if !authorized {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(
-                axum::http::header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer realm=\"lucent-monitor\""),
-            )],
-            Json(serde_json::json!({
-                "error": "Unauthorized: valid Bearer or X-Lucent-Token required"
-            })),
-        )
-            .into_response();
+        let mut resp = admin_error_response(StatusCode::UNAUTHORIZED, AppError::admin_unauthorized());
+        resp.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"lucent-monitor\""),
+        );
+        return resp;
     }
 
     next.run(req).await
@@ -1142,13 +1213,14 @@ async fn proxy_host_guard(
     req: Request,
     next: Next,
 ) -> Response {
+    let protocol = infer_protocol_from_request(req.uri(), req.headers());
     let listen_addr = state.actual_listen_addr();
     let Some(port) = extract_port_from_addr(&listen_addr) else {
-        return (
+        return protocol_error_response(
+            protocol,
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Forbidden proxy host header" })),
-        )
-            .into_response();
+            &AppError::proxy_host_forbidden(),
+        );
     };
 
     let has_connect_info = req.extensions().get::<ConnectInfo<SocketAddr>>().is_some();
@@ -1172,19 +1244,19 @@ async fn proxy_host_guard(
                 .map(|s| allowed_hosts.contains(&s.trim().to_ascii_lowercase()))
                 .unwrap_or(false);
             if !host_ok {
-                return (
+                return protocol_error_response(
+                    protocol,
                     StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({ "error": "Forbidden proxy host header" })),
-                )
-                    .into_response();
+                    &AppError::proxy_host_forbidden(),
+                );
             }
         }
         None if has_connect_info => {
-            return (
+            return protocol_error_response(
+                protocol,
                 StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "Forbidden proxy host header" })),
-            )
-                .into_response();
+                &AppError::proxy_host_forbidden(),
+            );
         }
         None => {
             // In-process `oneshot` test without ConnectInfo/Host header.
@@ -1390,13 +1462,13 @@ async fn monitor_events_sse(
 async fn monitor_upsert_provider(
     State(state): State<Arc<AppState>>,
     Json(input): Json<UpsertProviderInput>,
-) -> Result<Json<MonitorSnapshot>, (StatusCode, Json<serde_json::Value>)> {
+) -> Response {
     match state.providers.upsert(input) {
-        Ok(_) => Ok(Json(state.broadcast_now())),
-        Err(err) => Err((
+        Ok(_) => Json(state.broadcast_now()).into_response(),
+        Err(err) => admin_error_response(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )),
+            AppError::from_provider_error(&err),
+        ),
     }
 }
 
@@ -1419,7 +1491,7 @@ async fn monitor_set_default_provider(
 async fn monitor_stop_process(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<StopProcessPayload>,
-) -> Result<Json<MonitorSnapshot>, (StatusCode, Json<serde_json::Value>)> {
+) -> Response {
     match state
         .os_probe
         .set_process_stopped(payload.pid, payload.stopped)
@@ -1428,12 +1500,12 @@ async fn monitor_stop_process(
             if !payload.stopped {
                 state.clear_auto_frozen_for_pid(payload.pid);
             }
-            Ok(Json(state.broadcast_now()))
+            Json(state.broadcast_now()).into_response()
         }
-        Err(err) => Err((
+        Err(err) => admin_error_response(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )),
+            AppError::from_process_error(Some(payload.pid), payload.stopped, &err),
+        ),
     }
 }
 
@@ -1445,13 +1517,10 @@ async fn monitor_clear_traffic(State(state): State<Arc<AppState>>) -> Json<Monit
 async fn monitor_control_chain_hop(
     State(state): State<Arc<AppState>>,
     Json(action): Json<ChainHopAction>,
-) -> Result<Json<MonitorSnapshot>, (StatusCode, Json<serde_json::Value>)> {
+) -> Response {
     match state.control_chain_hop(action) {
-        Ok(snap) => Ok(Json(snap)),
-        Err(err) => Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )),
+        Ok(snap) => Json(snap).into_response(),
+        Err(err) => admin_error_response(StatusCode::BAD_REQUEST, err),
     }
 }
 
@@ -1469,24 +1538,19 @@ async fn monitor_set_burst_fuse(
 async fn monitor_probe_docker(
     State(state): State<Arc<AppState>>,
     payload: Option<Json<DockerProbePayload>>,
-) -> Result<Json<MonitorSnapshot>, (StatusCode, Json<serde_json::Value>)> {
+) -> Response {
     let container_ids = payload.and_then(|Json(p)| p.container_ids);
     let state_clone = state.clone();
     let res = tokio::task::spawn_blocking(move || state_clone.probe_docker_connections(container_ids))
-        .await
-        .map_err(|err| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Docker probe task failed: {}", err) })),
-            )
-        })?;
+        .await;
 
     match res {
-        Ok(snap) => Ok(Json(snap)),
-        Err(err) => Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
-        )),
+        Ok(Ok(snap)) => Json(snap).into_response(),
+        Ok(Err(err)) => admin_error_response(StatusCode::BAD_REQUEST, err),
+        Err(err) => admin_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::internal("探测容器连接任务意外中断。", err.to_string()),
+        ),
     }
 }
 
@@ -1529,13 +1593,12 @@ async fn proxy_slug_inner(
     body: Bytes,
 ) -> Response {
     let Some(provider) = state.providers.find_by_slug(slug) else {
-        return (
+        let inferred = infer_protocol_from_request(&uri, &headers);
+        return protocol_error_response(
+            inferred,
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": format!("Unknown or disabled provider slug: {}", slug)
-            })),
-        )
-            .into_response();
+            &AppError::provider_not_found(slug),
+        );
     };
 
     let clean_rest = rest.trim_start_matches('/');
@@ -1549,6 +1612,7 @@ async fn proxy_slug_inner(
     forward_transparent(
         state,
         peer_addr,
+        provider.protocol,
         &provider.slug,
         &provider.name,
         provider.block_on_secret,
@@ -1598,16 +1662,15 @@ async fn proxy_default_inner(
     body: Bytes,
 ) -> Response {
     let display_path = format!("/{}", full_rest);
+    let inferred = infer_protocol_from_request(&uri, &headers);
 
     // Reject arbitrary upstream forwarding header (SSRF / open-relay defense)
     if headers.contains_key("x-target-upstream") {
-        return (
+        return protocol_error_response(
+            inferred,
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": "x-target-upstream is disabled; register a provider in Lucent instead"
-            })),
-        )
-            .into_response();
+            &AppError::proxy_header_disabled(),
+        );
     }
 
     // Strict x-provider resolution: never fall back silently when x-provider is explicitly supplied
@@ -1616,26 +1679,22 @@ async fn proxy_default_inner(
         match state.providers.find_by_slug(slug) {
             Some(p) => p,
             None => {
-                return (
+                return protocol_error_response(
+                    inferred,
                     StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({
-                        "error": format!("Unknown or disabled provider slug in x-provider: {}", slug)
-                    })),
-                )
-                    .into_response();
+                    &AppError::provider_not_found(slug),
+                );
             }
         }
     } else {
         match state.providers.default_provider() {
             Some(p) => p,
             None => {
-                return (
+                return protocol_error_response(
+                    inferred,
                     StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({
-                        "error": "No enabled default provider configured"
-                    })),
-                )
-                    .into_response();
+                    &AppError::no_default_provider(),
+                );
             }
         }
     };
@@ -1644,6 +1703,7 @@ async fn proxy_default_inner(
     forward_transparent(
         state,
         peer_addr,
+        provider.protocol,
         &provider.slug,
         &provider.name,
         provider.block_on_secret,
@@ -1660,6 +1720,7 @@ async fn proxy_default_inner(
 async fn forward_transparent(
     state: Arc<AppState>,
     peer_addr: Option<SocketAddr>,
+    protocol: ProtocolKind,
     provider_slug: &str,
     provider_name: &str,
     block_on_secret: bool,
@@ -1672,14 +1733,11 @@ async fn forward_transparent(
     // Self-loop protection: reject direct loop to our bound listen address or matching instance guard
     let current_listen = state.actual_listen_addr();
     if is_self_loop_url(target_url, &current_listen) {
-        return (
+        return protocol_error_response(
+            protocol,
             StatusCode::LOOP_DETECTED,
-            Json(serde_json::json!({
-                "error": format!("Refusing self-loop request to Lucent router ({})", current_listen),
-                "provider": provider_slug
-            })),
-        )
-            .into_response();
+            &AppError::proxy_self_loop(provider_slug, &current_listen),
+        );
     }
 
     if let Some(guard_val) = incoming_headers
@@ -1687,16 +1745,15 @@ async fn forward_transparent(
         .and_then(|v| v.to_str().ok())
     {
         if guard_val.trim() == state.instance_id {
-            return (
+            return protocol_error_response(
+                protocol,
                 StatusCode::LOOP_DETECTED,
-                Json(serde_json::json!({
-                    "error": "Loop detected via x-lucent-loop-guard",
-                    "provider": provider_slug
-                })),
-            )
-                .into_response();
+                &AppError::proxy_self_loop(provider_slug, &current_listen),
+            );
         }
     }
+
+    let target_host = extract_host_from_url(target_url);
 
     if let Some(peer) = peer_addr {
         state.record_peer_route(
@@ -1704,7 +1761,7 @@ async fn forward_transparent(
             PeerRouteInfo {
                 provider_slug: provider_slug.to_string(),
                 provider_name: provider_name.to_string(),
-                upstream_host: extract_host_from_url(target_url),
+                upstream_host: target_host.clone(),
             },
         );
     }
@@ -1743,15 +1800,11 @@ async fn forward_transparent(
             flags: block_flags,
         });
         state.broadcast_now();
-        return (
+        return protocol_error_response(
+            protocol,
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": "Blocked by Lucent",
-                "provider": provider_slug,
-                "target": extract_host_from_url(target_url)
-            })),
-        )
-            .into_response();
+            &AppError::proxy_target_blocked(provider_slug, &target_host),
+        );
     }
 
     // Optional per-provider blockOnSecret guard (default false: transparent pass-through)
@@ -1774,15 +1827,11 @@ async fn forward_transparent(
             flags: flags.clone(),
         });
         state.broadcast_now();
-        return (
+        return protocol_error_response(
+            protocol,
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": "Blocked by provider blockOnSecret policy",
-                "provider": provider_slug,
-                "flags": flags
-            })),
-        )
-            .into_response();
+            &AppError::proxy_secret_blocked(provider_slug, &flags),
+        );
     }
 
     // Immediately record & broadcast `inFlight: true` at 0ms so UI shows live request start
@@ -1846,13 +1895,11 @@ async fn forward_transparent(
                 latency_ms,
             );
             state.broadcast_now();
-            return (
+            return protocol_error_response(
+                protocol,
                 StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": format!("Upstream request failed: {}", err)
-                })),
-            )
-                .into_response();
+                &AppError::from_reqwest_error(&target_host, &err),
+            );
         }
     };
 

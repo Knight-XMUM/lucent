@@ -2,6 +2,7 @@ pub mod app_signatures;
 pub mod cmd_timeout;
 pub mod controls;
 pub mod docker_probe;
+pub mod errors;
 pub mod net_rates;
 pub mod os_probe;
 pub mod providers;
@@ -234,6 +235,24 @@ pub struct ApiTrafficRecord {
     pub flags: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformCapabilities {
+    pub process_freeze_supported: bool,
+    pub per_pid_net_rates_supported: bool,
+    pub platform: String,
+}
+
+impl PlatformCapabilities {
+    pub fn current() -> Self {
+        Self {
+            process_freeze_supported: cfg!(unix),
+            per_pid_net_rates_supported: cfg!(target_os = "macos"),
+            platform: std::env::consts::OS.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorSnapshot {
@@ -249,6 +268,8 @@ pub struct MonitorSnapshot {
     pub auto_freeze_on_burst: bool,
     #[serde(default = "default_auto_resume_secs")]
     pub auto_resume_secs: u64,
+    #[serde(default = "PlatformCapabilities::current")]
+    pub capabilities: PlatformCapabilities,
     pub app_groups: Vec<AppGroupNode>,
     pub interface_stats: Vec<NetworkInterfaceStat>,
     pub processes: Vec<ProcessNode>,

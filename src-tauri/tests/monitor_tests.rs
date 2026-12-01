@@ -2066,3 +2066,181 @@ fn test_emergency_panic_restore_preserves_wal_and_parser_fuzz_zero_panics() {
         let _ = is_self_loop_url(&lossy, "127.0.0.1:3425");
     }
 }
+
+#[tokio::test]
+async fn test_protocol_formatted_proxy_errors_and_structured_admin_errors() {
+    let upstream_base = spawn_test_upstream().await;
+    let state = Arc::new(AppState::for_test());
+    state
+        .providers
+        .upsert(UpsertProviderInput {
+            slug: "err-openai".to_string(),
+            name: "Err OpenAI".to_string(),
+            protocol: ProtocolKind::Openai,
+            upstream_url: upstream_base.clone(),
+            is_default: false,
+            block_on_secret: false,
+        })
+        .unwrap();
+    state
+        .providers
+        .upsert(UpsertProviderInput {
+            slug: "err-anthropic".to_string(),
+            name: "Err Anthropic".to_string(),
+            protocol: ProtocolKind::Anthropic,
+            upstream_url: upstream_base.clone(),
+            is_default: false,
+            block_on_secret: false,
+        })
+        .unwrap();
+    state
+        .providers
+        .upsert(UpsertProviderInput {
+            slug: "err-ollama".to_string(),
+            name: "Err Ollama".to_string(),
+            protocol: ProtocolKind::Ollama,
+            upstream_url: upstream_base,
+            is_default: false,
+            block_on_secret: false,
+        })
+        .unwrap();
+
+    state.set_target_blocked("err-openai", true);
+    state.set_target_blocked("err-anthropic", true);
+    state.set_target_blocked("err-ollama", true);
+
+    let router = build_router(state.clone());
+
+    // 1. OpenAI format: { error: { message, type, code } } + x-lucent-error-code
+    let openai_resp = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/p/err-openai/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"model":"gpt-4o"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(openai_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        openai_resp
+            .headers()
+            .get("x-lucent-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("PROXY_TARGET_BLOCKED")
+    );
+    let openai_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(openai_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(openai_body["error"]["code"], "PROXY_TARGET_BLOCKED");
+    assert_eq!(openai_body["error"]["type"], "lucent_error");
+    assert!(openai_body["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Lucent"));
+
+    // 2. Anthropic format: { type: "error", error: { type, message } } + x-lucent-error-code
+    let anthropic_resp = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/p/err-anthropic/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"model":"claude-sonnet-4"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anthropic_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        anthropic_resp
+            .headers()
+            .get("x-lucent-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("PROXY_TARGET_BLOCKED")
+    );
+    let anthropic_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(anthropic_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(anthropic_body["type"], "error");
+    assert_eq!(anthropic_body["error"]["type"], "lucent_error");
+    assert!(anthropic_body["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Lucent"));
+
+    // 3. Ollama format: { error: "..." } + x-lucent-error-code
+    let ollama_resp = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/p/err-ollama/api/chat")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"model":"qwen2.5"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ollama_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        ollama_resp
+            .headers()
+            .get("x-lucent-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("PROXY_TARGET_BLOCKED")
+    );
+    let ollama_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(ollama_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(ollama_body["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Lucent"));
+
+    // 4. Structured AppError on /_monitor/* (untracked PID -> PROC_UNTRACKED with Chinese message + action)
+    let admin_resp = router
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/_monitor/process/stop")
+                .header("host", "127.0.0.1:3425")
+                .header("authorization", format!("Bearer {}", state.monitor_token()))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"pid":1,"stopped":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        admin_resp
+            .headers()
+            .get("x-lucent-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("PROC_PROTECTED_SYSTEM")
+    );
+    let admin_err: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(admin_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(admin_err["code"], "PROC_PROTECTED_SYSTEM");
+    assert!(!admin_err["message"].as_str().unwrap_or("").is_empty());
+    assert!(!admin_err["action"].as_str().unwrap_or("").is_empty());
+    assert!(!admin_err["detail"].as_str().unwrap_or("").is_empty());
+}
