@@ -43,6 +43,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
   onSetDefaultProvider,
   onReportError,
 }) => {
+  const isEn = locale === "en";
   const [showAddForm, setShowAddForm] = useState(false);
   const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
   const [busySlug, setBusySlug] = useState<string | null>(null);
@@ -166,7 +167,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
             onClick={onBack}
             className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-[12px] font-semibold text-[#334155] hover:border-slate-300 hover:bg-white hover:text-[#0F172A]"
           >
-            ← 返回总览
+            {isEn ? "← Overview" : "← 返回总览"}
           </button>
           <div>
             <h1 className="text-[14.5px] font-bold text-[#0F172A]">
@@ -180,7 +181,9 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
               <code className="font-mono-tabular text-[#334155]">
                 {listenAddr}
               </code>{" "}
-              透明多协议透传 · 仅保存路由地址，绝不读取或存储 API Key
+              {isEn
+                ? "transparent multi-protocol pass-through · stores route URLs only, never reads or persists API keys"
+                : "透明多协议透传 · 仅保存路由地址，绝不读取或存储 API Key"}
             </p>
           </div>
         </div>
@@ -190,7 +193,11 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
           onClick={() => setShowAddForm((prev) => !prev)}
           className="rounded-md bg-[#111827] px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-[#1E293B]"
         >
-          {showAddForm ? "收起表单" : "+ Add Provider"}
+          {showAddForm
+            ? isEn
+              ? "Hide Form"
+              : "收起表单"
+            : "+ Add Provider"}
         </button>
       </div>
 
@@ -262,7 +269,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                   onChange={(e) => setIsDefault(e.target.checked)}
                   className="rounded border-slate-300"
                 />
-                设为 Default Provider
+                {isEn ? "Set as Default Provider" : "设为 Default Provider"}
               </label>
               <label className="inline-flex items-center gap-1.5">
                 <input
@@ -271,7 +278,9 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                   onChange={(e) => setBlockOnSecret(e.target.checked)}
                   className="rounded border-slate-300"
                 />
-                Block on Secret（检测到私钥时阻断）
+                {isEn
+                  ? "Block on Secret (block matching private key patterns)"
+                  : "Block on Secret（检测到私钥时阻断）"}
               </label>
             </div>
 
@@ -281,7 +290,13 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                 disabled={submitting}
                 className="rounded-md bg-[#111827] px-3.5 py-1.5 text-[12px] font-semibold text-white hover:bg-[#1E293B] disabled:opacity-50"
               >
-                {submitting ? "保存中..." : "保存 Provider"}
+                {submitting
+                  ? isEn
+                    ? "Saving..."
+                    : "保存中..."
+                  : isEn
+                    ? "Save Provider"
+                    : "保存 Provider"}
               </button>
             </div>
           </div>
@@ -392,7 +407,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                       onClick={() => setPendingDelete(p)}
                       className="text-[11.5px] font-medium text-[#64748B] hover:text-red-600 disabled:opacity-50"
                     >
-                      删除
+                      {isEn ? "Delete" : "删除"}
                     </button>
                   </td>
                 </tr>
@@ -404,12 +419,19 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
 
       <ConfirmActionDialog
         open={pendingDelete !== null}
-        title="确认删除 Provider？"
-        description="删除后该本地路由将立即失效，指向此路径的客户端请求将无法继续转发。"
+        title={isEn ? "Delete Provider?" : "确认删除 Provider？"}
+        description={
+          isEn
+            ? "This local route will stop working immediately and clients pointing to this path will no longer be forwarded."
+            : "删除后该本地路由将立即失效，指向此路径的客户端请求将无法继续转发。"
+        }
         details={
           pendingDelete
             ? [
-                { label: "Provider 名称", value: pendingDelete.name },
+                {
+                  label: isEn ? "Provider Name" : "Provider 名称",
+                  value: pendingDelete.name,
+                },
                 { label: "Slug", value: pendingDelete.slug, mono: true },
                 {
                   label: "Upstream URL",
@@ -419,7 +441,8 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
               ]
             : undefined
         }
-        confirmLabel="确认删除"
+        confirmLabel={isEn ? "Confirm Delete" : "确认删除"}
+        locale={locale}
         tone="danger"
         busy={pendingDelete !== null && busySlug === pendingDelete.slug}
         onConfirm={handleConfirmDelete}

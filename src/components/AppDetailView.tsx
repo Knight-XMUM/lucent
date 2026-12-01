@@ -8,6 +8,7 @@ import type {
   ProcessNode,
   RoutingProvider,
 } from "../types/monitor";
+import type { Locale } from "../utils/i18n";
 import { DataFlowGraph, type FlowFilter } from "./DataFlowGraph";
 import { PipelineBlockStrip } from "./PipelineBlockStrip";
 
@@ -24,6 +25,7 @@ interface AppDetailViewProps {
   busyActionKey: string | null;
   probingDocker: boolean;
   processFreezeSupported?: boolean;
+  locale?: Locale;
   onBack: () => void;
   onToggleProcessStop: (pid: number, stopped: boolean) => void;
   onControlHop: (action: ChainHopAction) => Promise<void>;
@@ -78,12 +80,14 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
   busyActionKey,
   probingDocker,
   processFreezeSupported = true,
+  locale = "zh",
   onBack,
   onToggleProcessStop,
   onControlHop,
   onProbeDocker,
   onClearTraffic,
 }) => {
+  const isEn = locale === "en";
   const [filter, setFilter] = useState<FlowFilter | null>(null);
   const [activeTab, setActiveTab] = useState<DetailTab>("sockets");
   const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
@@ -236,7 +240,7 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
             onClick={onBack}
             className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-[12px] font-semibold text-[#334155] hover:border-slate-300 hover:bg-white hover:text-[#0F172A]"
           >
-            ← 返回总览
+            {isEn ? "← Overview" : "← 返回总览"}
           </button>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -250,7 +254,9 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
             {hasAutoResumeCountdown && (
               <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 py-0.5 pr-1 pl-2.5 text-[11px] font-bold text-amber-800 ring-1 ring-amber-200">
                 <span className="font-mono-tabular">
-                  自动冻结 · {app.autoResumeRemainingSecs}s 后恢复
+                  {isEn
+                    ? `Auto-Frozen · resumes in ${app.autoResumeRemainingSecs}s`
+                    : `自动冻结 · ${app.autoResumeRemainingSecs}s 后恢复`}
                 </span>
                 <button
                   type="button"
@@ -258,7 +264,7 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
                   onClick={handleImmediateRestore}
                   className="rounded-full border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 disabled:opacity-50"
                 >
-                  {isRestoreBusy ? "..." : "立即恢复"}
+                  {isRestoreBusy ? "..." : isEn ? "Resume Now" : "立即恢复"}
                 </button>
               </div>
             )}
@@ -274,10 +280,20 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
                       : undefined
                   )
                 }
-                title="按需执行一次容器 /proc/net/tcp 连接探测（平时不在后台轮询 docker exec）"
+                title={
+                  isEn
+                    ? "Run on-demand /proc/net/tcp probe inside containers (never polled automatically in background)"
+                    : "按需执行一次容器 /proc/net/tcp 连接探测（平时不在后台轮询 docker exec）"
+                }
                 className="rounded-md border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11.5px] font-semibold text-sky-700 transition-colors hover:border-sky-300 hover:bg-sky-100 disabled:opacity-50"
               >
-                {probingDocker ? "探测中..." : "探测容器连接"}
+                {probingDocker
+                  ? isEn
+                    ? "Probing..."
+                    : "探测中..."
+                  : isEn
+                    ? "Probe Containers"
+                    : "探测容器连接"}
               </button>
             )}
           </div>
@@ -328,6 +344,7 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
           blocks={app.pipelineBlocks}
           busyActionKey={busyActionKey}
           processFreezeSupported={processFreezeSupported}
+          locale={locale}
           onControlHop={onControlHop}
         />
       )}
@@ -343,6 +360,7 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
         filter={filter}
         busyPid={busyPid}
         processFreezeSupported={processFreezeSupported}
+        locale={locale}
         onSelectFilter={setFilter}
         onToggleProcessStop={onToggleProcessStop}
       />
@@ -389,7 +407,7 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
                 onClick={() => setFilter(null)}
                 className="rounded-md bg-slate-100 px-2 py-1 text-[11px] font-medium text-[#334155] hover:bg-slate-200"
               >
-                已过滤: {filter.label} ×
+                {isEn ? "Filtered:" : "已过滤:"} {filter.label} ×
               </button>
             )}
             {activeTab === "routes" && recentTraffic.length > 0 && (
@@ -398,7 +416,7 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
                 onClick={() => void onClearTraffic()}
                 className="rounded-md border border-[#E2E8F0] px-2.5 py-1 text-[11.5px] font-medium text-[#475569] hover:bg-slate-50 hover:text-[#0F172A]"
               >
-                清空记录
+                {isEn ? "Clear" : "清空记录"}
               </button>
             )}
           </div>
@@ -409,7 +427,9 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
           <div className="overflow-x-auto">
             {filteredConnections.length === 0 ? (
               <div className="px-4 py-10 text-center text-[12.5px] text-[#64748B]">
-                该软件当前无匹配的活跃 TCP 连接。
+                {isEn
+                  ? "No active TCP connections matching this filter."
+                  : "该软件当前无匹配的活跃 TCP 连接。"}
               </div>
             ) : (
               <table className="w-full border-collapse text-left text-[12px]">
@@ -506,8 +526,18 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
             {/* Quick Route Copy Strip */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F1F5F9] bg-[#F8FAFC]/80 px-4 py-2.5 text-[11.5px]">
               <span className="text-[#475569]">
-                将 <strong className="text-[#0F172A]">{app.name}</strong> 的 API
-                Base URL 指向本地路由，即可实时观测 Model、字节数与流式状态：
+                {isEn ? (
+                  <>
+                    Point <strong className="text-[#0F172A]">{app.name}</strong>
+                    &apos;s API Base URL to the local router to observe model,
+                    bytes &amp; streaming status live:
+                  </>
+                ) : (
+                  <>
+                    将 <strong className="text-[#0F172A]">{app.name}</strong> 的
+                    API Base URL 指向本地路由，即可实时观测 Model、字节数与流式状态：
+                  </>
+                )}
               </span>
               <div className="flex flex-wrap items-center gap-1.5">
                 {providers.slice(0, 4).map((p) => (
@@ -529,12 +559,25 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
             <div className="overflow-x-auto">
               {filteredTraffic.length === 0 ? (
                 <div className="px-4 py-10 text-center text-[12.5px] text-[#64748B]">
-                  暂无经过 Local Router 的 API 请求记录。可复制{" "}
-                  <code className="font-mono-tabular rounded bg-[#F1F5F9] px-1.5 py-0.5 font-semibold text-[#0F172A]">
-                    {defaultProvider?.localBaseUrl ??
-                      `http://${listenAddr}/p/openrouter`}
-                  </code>{" "}
-                  配置到客户端。
+                  {isEn ? (
+                    <>
+                      No API traffic recorded through Local Router yet. Copy{" "}
+                      <code className="font-mono-tabular rounded bg-[#F1F5F9] px-1.5 py-0.5 font-semibold text-[#0F172A]">
+                        {defaultProvider?.localBaseUrl ??
+                          `http://${listenAddr}/p/openrouter`}
+                      </code>{" "}
+                      into your client settings.
+                    </>
+                  ) : (
+                    <>
+                      暂无经过 Local Router 的 API 请求记录。可复制{" "}
+                      <code className="font-mono-tabular rounded bg-[#F1F5F9] px-1.5 py-0.5 font-semibold text-[#0F172A]">
+                        {defaultProvider?.localBaseUrl ??
+                          `http://${listenAddr}/p/openrouter`}
+                      </code>{" "}
+                      配置到客户端。
+                    </>
+                  )}
                 </div>
               ) : (
                 <table className="w-full border-collapse text-left text-[12px]">

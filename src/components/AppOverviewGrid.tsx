@@ -5,6 +5,7 @@ import type {
   ChainHopAction,
   RoutingProvider,
 } from "../types/monitor";
+import type { Locale } from "../utils/i18n";
 import {
   ConfirmActionDialog,
   type ConfirmActionDetail,
@@ -21,6 +22,7 @@ interface AppOverviewGridProps {
   providers: RoutingProvider[];
   busyActionKey: string | null;
   processFreezeSupported?: boolean;
+  locale?: Locale;
   onSelectApp: (appGroupId: string) => void;
   onOpenProviders: () => void;
   onControlHop: (action: ChainHopAction) => Promise<void>;
@@ -59,10 +61,12 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
   providers,
   busyActionKey,
   processFreezeSupported = true,
+  locale = "zh",
   onSelectApp,
   onOpenProviders,
   onControlHop,
 }) => {
+  const isEn = locale === "en";
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(
     null
   );
@@ -96,15 +100,27 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
             </span>
           </h1>
           <p className="text-[12px] text-[#64748B]">
-            按软件聚合本机进程、多跳本地转发与 Docker 容器链路 · 点击任意卡片下钻查看逐跳积木块与明细
+            {isEn
+              ? "Groups host processes, multi-hop local relays & Docker containers per AI app · Click any card to inspect hop-by-hop controls"
+              : "按软件聚合本机进程、多跳本地转发与 Docker 容器链路 · 点击任意卡片下钻查看逐跳积木块与明细"}
           </p>
         </div>
 
         {recentTraffic.length > 0 && (
           <span className="font-mono-tabular rounded-full border border-[#E2E8F0] bg-white px-3 py-1 text-[11.5px] font-medium text-[#334155]">
-            Local Router 已记录{" "}
-            <strong className="text-[#0F172A]">{recentTraffic.length}</strong>{" "}
-            次 API 请求
+            {isEn ? (
+              <>
+                Local Router logged{" "}
+                <strong className="text-[#0F172A]">{recentTraffic.length}</strong>{" "}
+                API requests
+              </>
+            ) : (
+              <>
+                Local Router 已记录{" "}
+                <strong className="text-[#0F172A]">{recentTraffic.length}</strong>{" "}
+                次 API 请求
+              </>
+            )}
           </span>
         )}
       </div>
@@ -112,10 +128,14 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
       {appGroups.length === 0 ? (
         <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-white px-6 py-14 text-center">
           <p className="text-[13.5px] font-semibold text-[#334155]">
-            当前未检测到活跃 AI 软件进程或容器
+            {isEn
+              ? "No active AI software processes or containers detected"
+              : "当前未检测到活跃 AI 软件进程或容器"}
           </p>
           <p className="mt-1.5 text-[12px] text-[#64748B]">
-            启动 Claude / Cursor / DeepSeek / Ollama / Gemini 或 AI Docker 容器后将自动实时呈现；也可将客户端 Base URL 指向{" "}
+            {isEn
+              ? "Launch Claude / Cursor / DeepSeek / Ollama / Gemini or an AI Docker stack to monitor live, or point your client Base URL to "
+              : "启动 Claude / Cursor / DeepSeek / Ollama / Gemini 或 AI Docker 容器后将自动实时呈现；也可将客户端 Base URL 指向 "}
             <code className="font-mono-tabular rounded bg-[#F1F5F9] px-1.5 py-0.5 font-semibold text-[#0F172A]">
               {defaultProvider?.localBaseUrl ??
                 `http://${listenAddr}/p/openrouter`}
@@ -126,7 +146,7 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
             onClick={onOpenProviders}
             className="mt-4 rounded-lg border border-[#111827] bg-white px-3.5 py-1.5 text-[12px] font-semibold text-[#111827] hover:bg-[#111827] hover:text-white"
           >
-            查看 Providers 路由地址
+            {isEn ? "View Provider Routes" : "查看 Providers 路由地址"}
           </button>
         </div>
       ) : (
@@ -225,15 +245,20 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
               }
               if (primaryBlock) {
                 setPendingConfirm({
-                  title: `确认冻结 / 阻断 ${app.name} 链路？`,
-                  description:
-                    "将对该应用的主链路执行可逆熔断或阻断，可能中断当前正在进行的请求。",
+                  title: isEn
+                    ? `Block / Pause ${app.name} pipeline?`
+                    : `确认冻结 / 阻断 ${app.name} 链路？`,
+                  description: isEn
+                    ? "Applies a reversible pause or 403 block on this app's primary pipeline, which may interrupt active requests."
+                    : "将对该应用的主链路执行可逆熔断或阻断，可能中断当前正在进行的请求。",
                   details: [
-                    { label: "应用名称", value: app.name },
-                    ...describePipelineTargets(primaryBlock),
+                    { label: isEn ? "App" : "应用名称", value: app.name },
+                    ...describePipelineTargets(primaryBlock, locale),
                   ],
-                  note: "进程挂起与容器控制均为可逆操作，退出 Lucent 后将自动恢复。",
-                  confirmLabel: "确认阻断链路",
+                  note: isEn
+                    ? "All process and container controls are reversible and automatically restored when Lucent exits."
+                    : "进程挂起与容器控制均为可逆操作，退出 Lucent 后将自动恢复。",
+                  confirmLabel: isEn ? "Confirm Block" : "确认阻断链路",
                   tone: "danger",
                   action: {
                     kind: "blockWholePipeline",
@@ -244,19 +269,24 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                 });
               } else if (app.pids[0] !== undefined) {
                 setPendingConfirm({
-                  title: `确认冻结 ${app.name} 进程？`,
-                  description:
-                    "将暂停该进程的执行与网络传输，直到您点击恢复。",
+                  title: isEn
+                    ? `Pause ${app.name} process?`
+                    : `确认冻结 ${app.name} 进程？`,
+                  description: isEn
+                    ? "Pauses process execution and outbound network transfers until you click Resume."
+                    : "将暂停该进程的执行与网络传输，直到您点击恢复。",
                   details: [
-                    { label: "应用名称", value: app.name },
+                    { label: isEn ? "App" : "应用名称", value: app.name },
                     {
                       label: "PID",
                       value: String(app.pids[0]),
                       mono: true,
                     },
                   ],
-                  note: "该操作可随时一键恢复；退出 Lucent 时也会自动恢复进程运行。",
-                  confirmLabel: "确认冻结",
+                  note: isEn
+                    ? "Reversible in 1 click; also auto-resumed whenever Lucent exits."
+                    : "该操作可随时一键恢复；退出 Lucent 时也会自动恢复进程运行。",
+                  confirmLabel: isEn ? "Confirm Pause" : "确认冻结",
                   tone: "danger",
                   action: {
                     kind: "processStop",
@@ -281,15 +311,20 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                 return;
               }
               setPendingConfirm({
-                title: `确认 Block ${app.name} 整条链路？`,
-                description:
-                  "将对该应用主链路的控制点执行熔断或 403 阻断，可能中断正在进行的任务。",
+                title: isEn
+                  ? `Block entire ${app.name} pipeline?`
+                  : `确认 Block ${app.name} 整条链路？`,
+                description: isEn
+                  ? "Pauses the primary control hop or enables a 403 route block on this pipeline."
+                  : "将对该应用主链路的控制点执行熔断或 403 阻断，可能中断正在进行的任务。",
                 details: [
-                  { label: "应用名称", value: app.name },
-                  ...describePipelineTargets(primaryBlock),
+                  { label: isEn ? "App" : "应用名称", value: app.name },
+                  ...describePipelineTargets(primaryBlock, locale),
                 ],
-                note: "宿主机进程挂起与 Docker 容器暂停均为可逆操作，退出 Lucent 后将自动恢复。",
-                confirmLabel: "确认 Block 链路",
+                note: isEn
+                  ? "All host process pauses and Docker container controls are reversible and auto-restored when Lucent exits."
+                  : "宿主机进程挂起与 Docker 容器暂停均为可逆操作，退出 Lucent 后将自动恢复。",
+                confirmLabel: isEn ? "Confirm Block Chain" : "确认 Block 链路",
                 tone: "danger",
                 action: {
                   kind: "blockWholePipeline",
@@ -378,7 +413,9 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                   {hasAutoResumeCountdown && (
                     <div className="mt-2 flex flex-wrap items-center gap-2 pl-4">
                       <span className="font-mono-tabular inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10.5px] font-bold text-amber-800 ring-1 ring-amber-200">
-                        自动冻结 · {app.autoResumeRemainingSecs}s 后恢复
+                        {isEn
+                          ? `Auto-Frozen · resumes in ${app.autoResumeRemainingSecs}s`
+                          : `自动冻结 · ${app.autoResumeRemainingSecs}s 后恢复`}
                       </span>
                       <button
                         type="button"
@@ -386,7 +423,7 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                         onClick={executeImmediateRestore}
                         className="rounded border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
                       >
-                        {isBlockBusy ? "..." : "立即恢复"}
+                        {isBlockBusy ? "..." : isEn ? "Resume Now" : "立即恢复"}
                       </button>
                     </div>
                   )}
@@ -394,7 +431,9 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                   {app.burstAlert && (
                     <div className="mt-2 flex items-center gap-2 pl-4">
                       <span className="font-mono-tabular inline-flex items-center gap-1 rounded-full bg-red-100 px-2 py-0.5 text-[10.5px] font-bold text-red-700">
-                        10s 突发上传 {formatMb(app.burstTxBytes10s)}
+                        {isEn
+                          ? `10s Burst Upload ${formatMb(app.burstTxBytes10s)}`
+                          : `10s 突发上传 ${formatMb(app.burstTxBytes10s)}`}
                       </span>
                       <button
                         type="button"
@@ -402,12 +441,20 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                         title={
                           primaryBlockActionSupported
                             ? undefined
-                            : "当前系统暂不支持暂停或恢复本地进程"
+                            : isEn
+                              ? "Local process pause/resume is not supported on this OS"
+                              : "当前系统暂不支持暂停或恢复本地进程"
                         }
                         onClick={handleQuickFreezeOrBlock}
                         className="rounded bg-red-600 px-2 py-0.5 text-[10.5px] font-semibold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-45"
                       >
-                        {pipelineBlocked ? "恢复" : "冻结"}
+                        {pipelineBlocked
+                          ? isEn
+                            ? "Resume"
+                            : "恢复"
+                          : isEn
+                            ? "Freeze"
+                            : "冻结"}
                       </button>
                     </div>
                   )}
@@ -542,7 +589,9 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                       title={
                         primaryBlockActionSupported
                           ? undefined
-                          : "当前系统暂不支持暂停或恢复本地进程；请改用本地路由 403 阻断或 Docker 控制"
+                          : isEn
+                            ? "Local process pause/resume is unsupported on this OS; use 403 route blocking or Docker controls"
+                            : "当前系统暂不支持暂停或恢复本地进程；请改用本地路由 403 阻断或 Docker 控制"
                       }
                       onClick={handleRightBlockChain}
                       className={`shrink-0 rounded-md px-2 py-1 text-[10.5px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
@@ -554,8 +603,12 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                       {isBlockBusy
                         ? "..."
                         : primaryBlock.blocked
-                          ? "恢复"
-                          : "Block 链路"}
+                          ? isEn
+                            ? "Resume"
+                            : "恢复"
+                          : isEn
+                            ? "Block Chain"
+                            : "Block 链路"}
                     </button>
                   )}
                 </div>
@@ -576,7 +629,8 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
         description={pendingConfirm?.description ?? ""}
         details={pendingConfirm?.details}
         note={pendingConfirm?.note}
-        confirmLabel={pendingConfirm?.confirmLabel ?? "确认"}
+        confirmLabel={pendingConfirm?.confirmLabel ?? (isEn ? "Confirm" : "确认")}
+        locale={locale}
         tone={pendingConfirm?.tone ?? "danger"}
         busy={confirmBusy}
         onConfirm={handleConfirmExecute}

@@ -595,6 +595,7 @@ export const App: React.FC = () => {
             busyActionKey={busyActionKey}
             probingDocker={probingDocker}
             processFreezeSupported={processFreezeSupported}
+            locale={locale}
             onBack={() => setScreen({ kind: "overview" })}
             onToggleProcessStop={(pid, stopped) =>
               void handleToggleProcessStop(pid, stopped)
@@ -611,6 +612,7 @@ export const App: React.FC = () => {
             providers={snapshot.providers}
             busyActionKey={busyActionKey}
             processFreezeSupported={processFreezeSupported}
+            locale={locale}
             onSelectApp={(appGroupId) =>
               setScreen({ kind: "detail", appGroupId })
             }
@@ -622,25 +624,42 @@ export const App: React.FC = () => {
 
       <ConfirmActionDialog
         open={confirmEnableAutoFreeze}
-        title="确认开启「突发上传自动冻结」？"
-        description="开启后，当任意 AI 应用 10 秒内累计上传流量超过阈值时，Lucent 将自动暂停其对应进程或 Docker 容器。"
+        title={
+          isEn
+            ? "Enable Auto-Freeze on Burst Upload?"
+            : "确认开启「突发上传自动冻结」？"
+        }
+        description={
+          isEn
+            ? "When any AI app exceeds the 10-second outbound threshold, Lucent will automatically pause its highest-TX process or Docker container."
+            : "开启后，当任意 AI 应用 10 秒内累计上传流量超过阈值时，Lucent 将自动暂停其对应进程或 Docker 容器。"
+        }
         details={[
           {
-            label: "触发阈值",
+            label: isEn ? "Trigger Threshold" : "触发阈值",
             value: `${snapshot.burstThresholdMb} MB / 10s`,
             mono: true,
           },
           {
-            label: "自动恢复时长",
+            label: isEn ? "Auto-Resume Timer" : "自动恢复时长",
             value:
               snapshot.autoResumeSecs > 0
-                ? `${snapshot.autoResumeSecs}s 后自动恢复`
-                : "0s (仅手动恢复)",
+                ? isEn
+                  ? `Auto-resume after ${snapshot.autoResumeSecs}s`
+                  : `${snapshot.autoResumeSecs}s 后自动恢复`
+                : isEn
+                  ? "0s (manual resume only)"
+                  : "0s (仅手动恢复)",
             mono: true,
           },
         ]}
-        note="触发自动冻结后，您可以随时一键提前恢复；若 Lucent 退出，所有被自动冻结的进程与容器也会自动恢复。"
-        confirmLabel="确认开启自动冻结"
+        note={
+          isEn
+            ? "You can resume any auto-frozen app in 1 click, and all frozen processes/containers are also restored automatically when Lucent exits."
+            : "触发自动冻结后，您可以随时一键提前恢复；若 Lucent 退出，所有被自动冻结的进程与容器也会自动恢复。"
+        }
+        confirmLabel={isEn ? "Confirm Enable Auto-Freeze" : "确认开启自动冻结"}
+        locale={locale}
         tone="warning"
         busy={updatingFuse}
         onConfirm={async () => {

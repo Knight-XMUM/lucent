@@ -13,6 +13,7 @@ import type {
   ProcessNode,
   TransportVia,
 } from "../types/monitor";
+import type { Locale } from "../utils/i18n";
 import { ConfirmActionDialog } from "./ConfirmActionDialog";
 
 export type FlowFilter =
@@ -35,6 +36,7 @@ interface DataFlowGraphProps {
   filter: FlowFilter | null;
   busyPid: number | null;
   processFreezeSupported?: boolean;
+  locale?: Locale;
   onSelectFilter: (next: FlowFilter | null) => void;
   onToggleProcessStop: (pid: number, stopped: boolean) => void;
 }
@@ -77,9 +79,11 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
   filter,
   busyPid,
   processFreezeSupported = true,
+  locale = "zh",
   onSelectFilter,
   onToggleProcessStop,
 }) => {
+  const isEn = locale === "en";
   const containerRef = useRef<HTMLDivElement | null>(null);
   const procListRef = useRef<HTMLDivElement | null>(null);
   const endpointListRef = useRef<HTMLDivElement | null>(null);
@@ -343,7 +347,9 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
             Task Data Flow
           </h2>
           <span className="text-[11.5px] text-[#94A3B8]">
-            点击任务、通道或远端目标可过滤下方明细
+            {isEn
+              ? "Click any task, path, or remote host to filter details below"
+              : "点击任务、通道或远端目标可过滤下方明细"}
           </span>
         </div>
         <div className="flex items-center gap-2">
@@ -353,7 +359,13 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
               onClick={() => setExpanded((prev) => !prev)}
               className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-0.5 text-[11px] font-medium text-[#334155] hover:border-slate-300 hover:bg-white hover:text-[#0F172A]"
             >
-              {expanded ? "收起画布" : "展开全部画布"}
+              {expanded
+                ? isEn
+                  ? "Collapse Canvas"
+                  : "收起画布"
+                : isEn
+                  ? "Expand Full Canvas"
+                  : "展开全部画布"}
             </button>
           )}
           {filter && (
@@ -362,7 +374,7 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
               onClick={() => onSelectFilter(null)}
               className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 text-[11px] font-medium text-[#475569] hover:border-slate-300 hover:text-[#0F172A]"
             >
-              清除过滤: {filter.label} ×
+              {isEn ? "Clear filter:" : "清除过滤:"} {filter.label} ×
             </button>
           )}
         </div>
@@ -425,7 +437,7 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
 
           {processes.length === 0 ? (
             <div className="rounded-lg border border-dashed border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-6 text-center text-[12px] text-[#64748B]">
-              当前无活跃子进程
+              {isEn ? "No active subprocesses" : "当前无活跃子进程"}
             </div>
           ) : (
             <div
@@ -509,9 +521,15 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
                         title={
                           processFreezeSupported
                             ? proc.stopped
-                              ? "点击恢复该进程运行"
-                              : "点击暂停该进程及网络通信"
-                            : "当前系统暂不支持暂停或恢复本地进程"
+                              ? isEn
+                                ? "Click to resume this process"
+                                : "点击恢复该进程运行"
+                              : isEn
+                                ? "Click to pause this process and network I/O"
+                                : "点击暂停该进程及网络通信"
+                            : isEn
+                              ? "Local process pause/resume is not supported on this OS"
+                              : "当前系统暂不支持暂停或恢复本地进程"
                         }
                         onClick={(e) => {
                           e.stopPropagation();
@@ -528,7 +546,15 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
                             : "border-[#E2E8F0] bg-[#F8FAFC] text-[#475569] hover:border-slate-300 hover:text-[#0F172A]"
                         }`}
                       >
-                        {isBusy ? "..." : proc.stopped ? "恢复" : "暂停"}
+                        {isBusy
+                          ? "..."
+                          : proc.stopped
+                            ? isEn
+                              ? "Resume"
+                              : "恢复"
+                            : isEn
+                              ? "Pause"
+                              : "暂停"}
                       </button>
                     </div>
 
@@ -611,7 +637,9 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
                 </span>
               </div>
               <p className="mt-1.5 text-[11.5px] text-[#475569]">
-                协议感知 · 记录 Model / 字节 / 载荷标记
+                {isEn
+                  ? "Protocol-aware · Tracks model, bytes & payload tags"
+                  : "协议感知 · 记录 Model / 字节 / 载荷标记"}
               </p>
               <div className="font-mono-tabular mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#F1F5F9] pt-2 text-[11px] text-[#334155]">
                 <span>{routerConnCount} active conn</span>
@@ -660,11 +688,13 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
                   Direct TCP Socket
                 </span>
                 <span className="rounded bg-white px-2 py-0.5 text-[10.5px] font-medium text-[#475569] ring-1 ring-[#E2E8F0]">
-                  OS 直连
+                  {isEn ? "OS Direct" : "OS 直连"}
                 </span>
               </div>
               <p className="mt-1.5 text-[11.5px] text-[#64748B]">
-                未经过本地路由的外部连接
+                {isEn
+                  ? "Outbound sockets bypassing local router"
+                  : "未经过本地路由的外部连接"}
               </p>
               <div className="font-mono-tabular mt-2 border-t border-[#E2E8F0]/70 pt-2 text-[11px] text-[#475569]">
                 {directConnCount} active conn
@@ -682,7 +712,7 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
 
           {endpoints.length === 0 ? (
             <div className="rounded-lg border border-dashed border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-6 text-center text-[12px] text-[#64748B]">
-              当前无活跃远端连接
+              {isEn ? "No active remote connections" : "当前无活跃远端连接"}
             </div>
           ) : (
             <div
@@ -803,12 +833,19 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
 
       <ConfirmActionDialog
         open={pendingStopProc !== null}
-        title="确认暂停进程？"
-        description="暂停后该进程将停止执行与网络通信，直到您点击「恢复」。"
+        title={isEn ? "Pause this process?" : "确认暂停进程？"}
+        description={
+          isEn
+            ? "Execution and network traffic will pause immediately until you click Resume."
+            : "暂停后该进程将停止执行与网络通信，直到您点击「恢复」。"
+        }
         details={
           pendingStopProc
             ? [
-                { label: "进程名称", value: pendingStopProc.name },
+                {
+                  label: isEn ? "Process" : "进程名称",
+                  value: pendingStopProc.name,
+                },
                 {
                   label: "PID",
                   value: String(pendingStopProc.pid),
@@ -817,8 +854,13 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
               ]
             : undefined
         }
-        note="该操作可随时一键恢复；退出 Lucent 时也会自动恢复进程运行。"
-        confirmLabel="确认暂停"
+        note={
+          isEn
+            ? "Reversible in 1 click; also auto-resumed whenever Lucent exits."
+            : "该操作可随时一键恢复；退出 Lucent 时也会自动恢复进程运行。"
+        }
+        confirmLabel={isEn ? "Confirm Pause" : "确认暂停"}
+        locale={locale}
         tone="danger"
         busy={pendingStopProc !== null && busyPid === pendingStopProc.pid}
         onConfirm={() => {

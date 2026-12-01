@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useRef } from "react";
+import type { Locale } from "../utils/i18n";
 
 export interface ConfirmActionDetail {
   label: string;
@@ -14,6 +15,7 @@ export interface ConfirmActionDialogProps {
   note?: string;
   confirmLabel: string;
   cancelLabel?: string;
+  locale?: Locale;
   tone?: "danger" | "warning";
   busy?: boolean;
   onConfirm: () => void | Promise<void>;
@@ -27,12 +29,15 @@ export const ConfirmActionDialog: React.FC<ConfirmActionDialogProps> = ({
   details,
   note,
   confirmLabel,
-  cancelLabel = "取消",
+  cancelLabel,
+  locale = "zh",
   tone = "danger",
   busy = false,
   onConfirm,
   onCancel,
 }) => {
+  const isEn = locale === "en";
+  const resolvedCancelLabel = cancelLabel ?? (isEn ? "Cancel" : "取消");
   const titleId = useId();
   const descId = useId();
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -137,7 +142,7 @@ export const ConfirmActionDialog: React.FC<ConfirmActionDialogProps> = ({
             onClick={onCancel}
             className="rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-1.5 text-[12px] font-semibold text-[#334155] transition-colors hover:border-slate-300 hover:bg-[#F8FAFC] hover:text-[#0F172A] disabled:opacity-50"
           >
-            {cancelLabel}
+            {resolvedCancelLabel}
           </button>
           <button
             type="button"
@@ -149,7 +154,7 @@ export const ConfirmActionDialog: React.FC<ConfirmActionDialogProps> = ({
                 : "bg-red-600 hover:bg-red-700"
             }`}
           >
-            {busy ? "执行中..." : confirmLabel}
+            {busy ? (isEn ? "Working..." : "执行中...") : confirmLabel}
           </button>
         </div>
       </div>

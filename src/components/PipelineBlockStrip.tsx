@@ -5,6 +5,7 @@ import type {
   HopKind,
   PipelineBlock,
 } from "../types/monitor";
+import type { Locale } from "../utils/i18n";
 import {
   ConfirmActionDialog,
   type ConfirmActionDetail,
@@ -14,6 +15,7 @@ interface PipelineBlockStripProps {
   blocks: PipelineBlock[];
   busyActionKey: string | null;
   processFreezeSupported?: boolean;
+  locale?: Locale;
   onControlHop: (action: ChainHopAction) => Promise<void>;
 }
 
@@ -82,8 +84,10 @@ export function deriveRouterTargetId(hop: ChainHop): string | null {
 }
 
 export function describePipelineTargets(
-  block: PipelineBlock
+  block: PipelineBlock,
+  locale: Locale = "zh"
 ): ConfirmActionDetail[] {
+  const isEn = locale === "en";
   const details: ConfirmActionDetail[] = [];
 
   const dockerHop = block.hops.find(
@@ -103,7 +107,7 @@ export function describePipelineTargets(
 
   if (dockerHop && dockerHop.containerId) {
     details.push({
-      label: "控制目标 (Docker)",
+      label: isEn ? "Target (Docker)" : "控制目标 (Docker)",
       value: `${dockerHop.label} (${dockerHop.containerId.slice(0, 12)})`,
       mono: true,
     });
@@ -111,20 +115,20 @@ export function describePipelineTargets(
     const resolved = deriveRouterTargetId(routerHop);
     if (resolved) {
       details.push({
-        label: "路由阻断目标",
+        label: isEn ? "Router Block Target" : "路由阻断目标",
         value: resolved,
         mono: true,
       });
     }
   } else if (relayHop && relayHop.pid !== null) {
     details.push({
-      label: "控制目标 (中继 PID)",
+      label: isEn ? "Target (Relay PID)" : "控制目标 (中继 PID)",
       value: `${relayHop.label} (PID ${relayHop.pid})`,
       mono: true,
     });
   } else if (hostHop && hostHop.pid !== null) {
     details.push({
-      label: "控制目标 (宿主机 PID)",
+      label: isEn ? "Target (Host PID)" : "控制目标 (宿主机 PID)",
       value: `${hostHop.label} (PID ${hostHop.pid})`,
       mono: true,
     });
@@ -137,24 +141,33 @@ export function describePipelineTargets(
         .filter((t): t is string => t !== null)
     )
   );
-  if (allRouterTargets.length > 0 && !details.some((d) => d.label === "路由阻断目标")) {
+  if (
+    allRouterTargets.length > 0 &&
+    !details.some(
+      (d) => d.label === "路由阻断目标" || d.label === "Router Block Target"
+    )
+  ) {
     details.push({
-      label: "关联路由目标",
+      label: isEn ? "Associated Route" : "关联路由目标",
       value: allRouterTargets.join(", "),
       mono: true,
     });
   }
 
-  if (hostHop && hostHop.pid !== null && !details.some((d) => d.value.includes(`PID ${hostHop.pid}`))) {
+  if (
+    hostHop &&
+    hostHop.pid !== null &&
+    !details.some((d) => d.value.includes(`PID ${hostHop.pid}`))
+  ) {
     details.push({
-      label: "关联进程",
+      label: isEn ? "Associated Process" : "关联进程",
       value: `${hostHop.label} (PID ${hostHop.pid})`,
       mono: true,
     });
   }
 
   details.push({
-    label: "链路终点",
+    label: isEn ? "Final Target" : "链路终点",
     value: block.finalTarget,
     mono: true,
   });
@@ -177,8 +190,10 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
   blocks,
   busyActionKey,
   processFreezeSupported = true,
+  locale = "zh",
   onControlHop,
 }) => {
+  const isEn = locale === "en";
   const [copiedHopId, setCopiedHopId] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(
     null
@@ -224,7 +239,9 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
           </span>
         </div>
         <span className="text-[11.5px] text-[#94A3B8]">
-          支持整串一键熔断或针对任意单跳精准暂停 / 断网 / 403 阻断
+          {isEn
+            ? "Block the entire pipeline in 1 click or pause / disconnect / 403-block any individual hop"
+            : "支持整串一键熔断或针对任意单跳精准暂停 / 断网 / 403 阻断"}
         </span>
       </div>
 
@@ -268,7 +285,9 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                   title={
                     blockActionSupported
                       ? undefined
-                      : "当前系统暂不支持暂停或恢复本地进程；请改用本地路由 403 阻断或 Docker 控制"
+                      : isEn
+                        ? "Local process pause/resume is unsupported on this OS; use 403 route blocking or Docker controls"
+                        : "当前系统暂不支持暂停或恢复本地进程；请改用本地路由 403 阻断或 Docker 控制"
                   }
                   onClick={() => {
                     if (!blockActionSupported) return;
@@ -282,12 +301,19 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                       void onControlHop(action);
                     } else {
                       setPendingConfirm({
-                        title: "确认阻断整条链路？",
-                        description:
-                          "将对当前链路最高精度的可逆控制点执行熔断或阻断，可能中断正在进行的 AI 请求或任务。",
-                        details: describePipelineTargets(block),
-                        note: "宿主机进程挂起与 Docker 容器暂停/断网均为可逆操作，退出 Lucent 后将自动恢复。",
-                        confirmLabel: "确认 Block 整条链路",
+                        title: isEn
+                          ? "Block entire pipeline?"
+                          : "确认阻断整条链路？",
+                        description: isEn
+                          ? "Applies a reversible pause or 403 route block at the highest-precision control hop in this pipeline."
+                          : "将对当前链路最高精度的可逆控制点执行熔断或阻断，可能中断正在进行的 AI 请求或任务。",
+                        details: describePipelineTargets(block, locale),
+                        note: isEn
+                          ? "Host process pauses and Docker container controls are reversible and auto-restored when Lucent exits."
+                          : "宿主机进程挂起与 Docker 容器暂停/断网均为可逆操作，退出 Lucent 后将自动恢复。",
+                        confirmLabel: isEn
+                          ? "Confirm Block Pipeline"
+                          : "确认 Block 整条链路",
                         tone: "danger",
                         action,
                       });
@@ -300,10 +326,16 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                   }`}
                 >
                   {blockBusy
-                    ? "执行中..."
+                    ? isEn
+                      ? "Working..."
+                      : "执行中..."
                     : block.blocked
-                      ? "恢复整条链路"
-                      : "Block 整条链路"}
+                      ? isEn
+                        ? "Resume Pipeline"
+                        : "恢复整条链路"
+                      : isEn
+                        ? "Block Whole Pipeline"
+                        : "Block 整条链路"}
                 </button>
               </div>
 
@@ -372,12 +404,12 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                             )}
                             {hop.blockedOrPaused && (
                               <span className="rounded bg-red-100 px-1.5 py-0.2 text-[9.5px] font-semibold text-red-700">
-                                已熔断/挂起
+                                {isEn ? "Paused / Blocked" : "已熔断/挂起"}
                               </span>
                             )}
                             {hop.networkDisconnected && (
                               <span className="rounded bg-amber-100 px-1.5 py-0.2 text-[9.5px] font-semibold text-amber-800">
-                                已断网
+                                {isEn ? "Disconnected" : "已断网"}
                               </span>
                             )}
                           </div>
@@ -397,9 +429,15 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                 title={
                                   processFreezeSupported
                                     ? hop.blockedOrPaused
-                                      ? "点击恢复该进程运行"
-                                      : "点击暂停该进程及网络通信"
-                                    : "当前系统暂不支持暂停或恢复本地进程"
+                                      ? isEn
+                                        ? "Click to resume this process"
+                                        : "点击恢复该进程运行"
+                                      : isEn
+                                        ? "Click to pause this process and its network I/O"
+                                        : "点击暂停该进程及网络通信"
+                                    : isEn
+                                      ? "Local process pause/resume is not supported on this OS"
+                                      : "当前系统暂不支持暂停或恢复本地进程"
                                 }
                                 onClick={() => {
                                   if (!processFreezeSupported) return;
@@ -413,12 +451,15 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                     void onControlHop(action);
                                   } else {
                                     setPendingConfirm({
-                                      title: "确认暂停进程？",
-                                      description:
-                                        "暂停后该进程将立即停止执行及所有网络收发，直到您点击恢复。",
+                                      title: isEn
+                                        ? "Pause this process?"
+                                        : "确认暂停进程？",
+                                      description: isEn
+                                        ? "Immediately pauses process execution and network transfers until you click Resume."
+                                        : "暂停后该进程将立即停止执行及所有网络收发，直到您点击恢复。",
                                       details: [
                                         {
-                                          label: "进程名称",
+                                          label: isEn ? "Process" : "进程名称",
                                           value: hop.label,
                                         },
                                         {
@@ -427,8 +468,12 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                           mono: true,
                                         },
                                       ],
-                                      note: "该操作可随时一键恢复；退出 Lucent 时也会自动恢复进程运行。",
-                                      confirmLabel: "确认暂停",
+                                      note: isEn
+                                        ? "Reversible in 1 click; also auto-resumed when Lucent exits."
+                                        : "该操作可随时一键恢复；退出 Lucent 时也会自动恢复进程运行。",
+                                      confirmLabel: isEn
+                                        ? "Confirm Pause"
+                                        : "确认暂停",
                                       tone: "danger",
                                       action,
                                     });
@@ -440,7 +485,13 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                     : "border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:border-red-300 hover:bg-red-50 hover:text-red-700"
                                 }`}
                               >
-                                {hop.blockedOrPaused ? "恢复" : "暂停"}
+                                {hop.blockedOrPaused
+                                  ? isEn
+                                    ? "Resume"
+                                    : "恢复"
+                                  : isEn
+                                    ? "Pause"
+                                    : "暂停"}
                               </button>
                             )}
 
@@ -462,12 +513,17 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                       void onControlHop(action);
                                     } else {
                                       setPendingConfirm({
-                                        title: "确认暂停 Docker 容器？",
-                                        description:
-                                          "将执行 docker pause 冻结该容器内所有进程，正在运行的请求会立即停滞。",
+                                        title: isEn
+                                          ? "Pause Docker container?"
+                                          : "确认暂停 Docker 容器？",
+                                        description: isEn
+                                          ? "Runs docker pause to freeze all processes inside this container."
+                                          : "将执行 docker pause 冻结该容器内所有进程，正在运行的请求会立即停滞。",
                                         details: [
                                           {
-                                            label: "容器名称",
+                                            label: isEn
+                                              ? "Container"
+                                              : "容器名称",
                                             value: hop.label,
                                           },
                                           {
@@ -478,15 +534,21 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                           ...(hop.containerNetwork
                                             ? [
                                                 {
-                                                  label: "所属网络",
+                                                  label: isEn
+                                                    ? "Network"
+                                                    : "所属网络",
                                                   value: hop.containerNetwork,
                                                   mono: true,
                                                 },
                                               ]
                                             : []),
                                         ],
-                                        note: "退出 Lucent 后将自动 unpause 恢复该容器运行。",
-                                        confirmLabel: "确认 Docker Pause",
+                                        note: isEn
+                                          ? "Automatically unpaused when Lucent exits."
+                                          : "退出 Lucent 后将自动 unpause 恢复该容器运行。",
+                                        confirmLabel: isEn
+                                          ? "Confirm Docker Pause"
+                                          : "确认 Docker Pause",
                                         tone: "danger",
                                         action,
                                       });
@@ -518,12 +580,17 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                       void onControlHop(action);
                                     } else {
                                       setPendingConfirm({
-                                        title: "确认断开容器网络？",
-                                        description:
-                                          "将把该容器从当前 Docker 网络断开，切断其所有出站与入站连接。",
+                                        title: isEn
+                                          ? "Disconnect container network?"
+                                          : "确认断开容器网络？",
+                                        description: isEn
+                                          ? "Disconnects this container from its Docker network, cutting off all inbound and outbound traffic."
+                                          : "将把该容器从当前 Docker 网络断开，切断其所有出站与入站连接。",
                                         details: [
                                           {
-                                            label: "容器名称",
+                                            label: isEn
+                                              ? "Container"
+                                              : "容器名称",
                                             value: hop.label,
                                           },
                                           {
@@ -532,14 +599,23 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                             mono: true,
                                           },
                                           {
-                                            label: "Docker 网络",
+                                            label: isEn
+                                              ? "Docker Network"
+                                              : "Docker 网络",
                                             value:
-                                              hop.containerNetwork ?? "默认网络",
+                                              hop.containerNetwork ??
+                                              (isEn
+                                                ? "Default network"
+                                                : "默认网络"),
                                             mono: true,
                                           },
                                         ],
-                                        note: "退出 Lucent 后将自动重新连接该容器网络。",
-                                        confirmLabel: "确认断网",
+                                        note: isEn
+                                          ? "Automatically reconnected when Lucent exits."
+                                          : "退出 Lucent 后将自动重新连接该容器网络。",
+                                        confirmLabel: isEn
+                                          ? "Confirm Disconnect"
+                                          : "确认断网",
                                         tone: "warning",
                                         action,
                                       });
@@ -551,7 +627,13 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                       : "border-amber-200 bg-amber-50/70 text-amber-800 hover:bg-amber-100"
                                   }`}
                                 >
-                                  {hop.networkDisconnected ? "重连网络" : "断网"}
+                                  {hop.networkDisconnected
+                                    ? isEn
+                                      ? "Reconnect Net"
+                                      : "重连网络"
+                                    : isEn
+                                      ? "Disconnect Net"
+                                      : "断网"}
                                 </button>
                               </>
                             )}
@@ -573,21 +655,28 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                     void onControlHop(action);
                                   } else {
                                     setPendingConfirm({
-                                      title: "确认启用 403 路由阻断？",
-                                      description:
-                                        "Local Router 将对发往该目标的请求直接返回 403 Forbidden，直到您点击「恢复放行」。",
+                                      title: isEn
+                                        ? "Enable 403 route block?"
+                                        : "确认启用 403 路由阻断？",
+                                      description: isEn
+                                        ? "Local Router will immediately reject requests to this target with HTTP 403 until you click Unblock."
+                                        : "Local Router 将对发往该目标的请求直接返回 403 Forbidden，直到您点击「恢复放行」。",
                                       details: [
                                         {
-                                          label: "阻断目标",
+                                          label: isEn
+                                            ? "Block Target"
+                                            : "阻断目标",
                                           value: routeTarget,
                                           mono: true,
                                         },
                                         {
-                                          label: "节点名称",
+                                          label: isEn ? "Node" : "节点名称",
                                           value: hop.label,
                                         },
                                       ],
-                                      confirmLabel: "确认 403 Block",
+                                      confirmLabel: isEn
+                                        ? "Confirm 403 Block"
+                                        : "确认 403 Block",
                                       tone: "danger",
                                       action,
                                     });
@@ -599,7 +688,11 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                     : "border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:border-red-300 hover:bg-red-50 hover:text-red-700"
                                 }`}
                               >
-                                {hop.blockedOrPaused ? "恢复放行" : "403 Block"}
+                                {hop.blockedOrPaused
+                                  ? isEn
+                                    ? "Unblock"
+                                    : "恢复放行"
+                                  : "403 Block"}
                               </button>
                             )}
 
@@ -611,8 +704,12 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                               className="rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10.5px] font-semibold text-sky-700 hover:bg-sky-100"
                             >
                               {copiedHopId === hop.id
-                                ? "已复制探针参数"
-                                : "复制探针参数"}
+                                ? isEn
+                                  ? "Env Copied"
+                                  : "已复制探针参数"
+                                : isEn
+                                  ? "Copy Probe Env"
+                                  : "复制探针参数"}
                             </button>
                           )}
                         </div>
@@ -638,7 +735,8 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
         description={pendingConfirm?.description ?? ""}
         details={pendingConfirm?.details}
         note={pendingConfirm?.note}
-        confirmLabel={pendingConfirm?.confirmLabel ?? "确认"}
+        confirmLabel={pendingConfirm?.confirmLabel ?? (isEn ? "Confirm" : "确认")}
+        locale={locale}
         tone={pendingConfirm?.tone ?? "danger"}
         busy={confirmBusy}
         onConfirm={handleConfirmExecute}
