@@ -1,6 +1,6 @@
 [package]
 name = "lucent"
-version = "0.5.4"
+version = "0.5.5"
 description = "Lucent — local-first real-time network, multi-hop and Docker pipeline monitor for AI apps"
 authors = ["Knight"]
 edition = "2021"

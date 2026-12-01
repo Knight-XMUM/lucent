@@ -802,4 +802,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_all_backend_error_codes_are_documented_in_readme() {
+        let readme_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("README.md");
+        let readme = std::fs::read_to_string(&readme_path).expect("read README.md");
+        let mut missing = Vec::new();
+        for &code in ALL_BACKEND_ERROR_CODES {
+            let needle = format!("`{}`", code);
+            if !readme.contains(&needle) {
+                missing.push(code);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "README.md is missing documentation for backend error codes: {:?}",
+            missing
+        );
+    }
 }
