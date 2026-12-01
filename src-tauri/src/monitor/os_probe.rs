@@ -1,3 +1,5 @@
+pub use crate::monitor::app_signatures::classify_canonical_app;
+use crate::monitor::app_signatures::match_process_signature;
 use crate::monitor::cmd_timeout::run_command_with_timeout;
 use crate::monitor::controls::{ControlJournal, StoppedProcessRecord};
 use crate::monitor::docker_probe::{ContainerInfo, DockerProbe, DockerSnapshot};
@@ -31,34 +33,6 @@ const CRITICAL_SYSTEM_PROCESS_NAMES: &[&str] = &[
     "systemd",
 ];
 
-const AI_PROCESS_KEYWORDS: &[&str] = &[
-    "claude",
-    "cursor",
-    "windsurf",
-    "antigravity",
-    "gemini",
-    "deepseek",
-    "magpie",
-    "doubao",
-    "kimi",
-    "qwen",
-    "trae",
-    "kiro",
-    "zed",
-    "codex",
-    "dsh",
-    "ollama",
-    "lmstudio",
-    "cherry",
-    "chatbox",
-    "aider",
-    "cline",
-    "jan",
-    "open-webui",
-    "vllm",
-    "litellm",
-];
-
 #[derive(Debug, Clone)]
 pub struct RawTcpConn {
     pub pid: u32,
@@ -79,6 +53,8 @@ struct ProcInfo {
     ppid: u32,
     start_time: u64,
     name: String,
+    exe_path: String,
+    cmd_args: Vec<String>,
     cmd_summary: String,
     is_stopped_os: bool,
     cpu_usage_pct: f32,
@@ -257,10 +233,10 @@ impl OsProbe {
         let docker_snap = docker_probe.collect(&host_referenced_ports);
         let disconnected_containers = docker_probe.disconnected_set();
 
-        // 1. Identify primary AI processes by name or cmdline keywords
+        // 1. Identify primary AI processes via layered signature table (full exe_path + untruncated cmd_args)
         let mut tracked_pids: HashSet<u32> = HashSet::new();
         for (pid, info) in &proc_map {
-            if matches_ai_keyword(&info.name, &info.cmd_summary) {
+            if match_process_signature(&info.name, &info.exe_path, &info.cmd_args).is_some() {
                 tracked_pids.insert(*pid);
             }
         }
@@ -329,8 +305,8 @@ impl OsProbe {
         let mut pid_groups: HashMap<u32, (String, String)> = HashMap::new();
         for &pid in &tracked_pids {
             if let Some(info) = proc_map.get(&pid) {
-                if let Some(group) = classify_canonical_app(&info.name, &info.cmd_summary) {
-                    pid_groups.insert(pid, group);
+                if let Some(sig) = match_process_signature(&info.name, &info.exe_path, &info.cmd_args) {
+                    pid_groups.insert(pid, (sig.id.to_string(), sig.display_name.to_string()));
                 }
             }
         }
@@ -1394,17 +1370,17 @@ impl OsProbe {
             let name = proc_entry.name().to_string_lossy().to_string();
             let ppid = proc_entry.parent().map(|p| p.as_u32()).unwrap_or(0);
             let start_time = proc_entry.start_time();
-            let cmd_joined = proc_entry
+            let cmd_args: Vec<String> = proc_entry
                 .cmd()
                 .iter()
-                .map(|s| s.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ");
+                .map(|s| s.to_string_lossy().to_string())
+                .collect();
+            let cmd_joined = cmd_args.join(" ");
             let cmd_summary = if cmd_joined.is_empty() {
                 if exe_path.is_empty() {
                     name.clone()
                 } else {
-                    exe_path
+                    exe_path.clone()
                 }
             } else {
                 truncate_str(&cmd_joined, 120)
@@ -1421,6 +1397,8 @@ impl OsProbe {
                     ppid,
                     start_time,
                     name,
+                    exe_path,
+                    cmd_args,
                     cmd_summary,
                     is_stopped_os,
                     cpu_usage_pct,
@@ -1534,65 +1512,6 @@ fn is_process_stopped_os(pid: u32, proc_entry: &sysinfo::Process) -> bool {
     }
     let _ = pid;
     matches!(proc_entry.status(), sysinfo::ProcessStatus::Stop)
-}
-
-/// Map a process name / cmdline to its canonical software group `(id, display_name)`.
-pub fn classify_canonical_app(name: &str, cmd: &str) -> Option<(String, String)> {
-    let ln = name.to_lowercase();
-    let lc = cmd.to_lowercase();
-
-    if ln.contains("deepseek") || lc.contains("deepseek") {
-        return Some((
-            "app:deepseek-harness".to_string(),
-            "DeepSeek Harness".to_string(),
-        ));
-    }
-    if ln.contains("gemini") || ln == "agy" || ln.contains("antigravity") || lc.contains("gemini.app") {
-        return Some((
-            "app:gemini".to_string(),
-            "Gemini (Antigravity)".to_string(),
-        ));
-    }
-    if ln.contains("magpie") || lc.contains("magpie") {
-        return Some(("app:magpie".to_string(), "Magpie".to_string()));
-    }
-    if ln.contains("doubao") || lc.contains("doubao") {
-        return Some(("app:doubao".to_string(), "Doubao".to_string()));
-    }
-    if ln.contains("cursor") || lc.contains("cursor.app") {
-        return Some(("app:cursor".to_string(), "Cursor".to_string()));
-    }
-    if ln.contains("claude") || lc.contains("claude") {
-        return Some(("app:claude".to_string(), "Claude".to_string()));
-    }
-    if ln.contains("ollama") || lc.contains("ollama") {
-        return Some(("app:ollama".to_string(), "Ollama".to_string()));
-    }
-    if ln.contains("windsurf") {
-        return Some(("app:windsurf".to_string(), "Windsurf".to_string()));
-    }
-    if ln.contains("codex") {
-        return Some(("app:codex".to_string(), "Codex".to_string()));
-    }
-    if ln.contains("lmstudio") {
-        return Some(("app:lmstudio".to_string(), "LM Studio".to_string()));
-    }
-    if ln.contains("kimi") {
-        return Some(("app:kimi".to_string(), "Kimi".to_string()));
-    }
-    if ln.contains("qwen") {
-        return Some(("app:qwen".to_string(), "Qwen".to_string()));
-    }
-    if ln.contains("trae") {
-        return Some(("app:trae".to_string(), "Trae".to_string()));
-    }
-    if ln.contains("kiro") {
-        return Some(("app:kiro".to_string(), "Kiro".to_string()));
-    }
-    if ln.contains("zed") {
-        return Some(("app:zed".to_string(), "Zed".to_string()));
-    }
-    None
 }
 
 fn build_app_groups(
@@ -1798,17 +1717,6 @@ fn reverse_dns_blocking(ip: IpAddr) -> Option<String> {
 #[cfg(not(unix))]
 fn reverse_dns_blocking(_ip: IpAddr) -> Option<String> {
     None
-}
-
-fn matches_ai_keyword(name: &str, cmd: &str) -> bool {
-    let lower_name = name.to_lowercase();
-    if lower_name == "agy" {
-        return true;
-    }
-    let lower_cmd = cmd.to_lowercase();
-    AI_PROCESS_KEYWORDS
-        .iter()
-        .any(|kw| lower_name.contains(kw) || lower_cmd.contains(kw))
 }
 
 fn is_router_addr(remote_addr: &str, listen_addr: &str) -> bool {
