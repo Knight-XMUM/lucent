@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 
@@ -75,13 +74,25 @@ pub const APP_SIGNATURES: &[AppSignature] = &[
         python_modules: &[],
     },
     AppSignature {
-        id: "app:claude",
-        display_name: "Claude",
+        id: "app:claude-desktop",
+        display_name: "Claude Desktop",
         category: AppCategory::DesktopApp,
         bundle_ids: &["com.anthropic.claudefordesktop"],
         mac_app_bundles: &["claude"],
+        exact_exe_names: &["claude desktop"],
+        helper_prefixes: &["claude helper"],
+        cli_packages: &[],
+        cli_script_basenames: &[],
+        python_modules: &[],
+    },
+    AppSignature {
+        id: "app:claude-code",
+        display_name: "Claude Code",
+        category: AppCategory::CliAgent,
+        bundle_ids: &[],
+        mac_app_bundles: &[],
         exact_exe_names: &["claude", "claude-code"],
-        helper_prefixes: &["claude"],
+        helper_prefixes: &["claude-code"],
         cli_packages: &["@anthropic-ai/claude-code"],
         cli_script_basenames: &["claude", "claude-code"],
         python_modules: &[],
@@ -111,13 +122,25 @@ pub const APP_SIGNATURES: &[AppSignature] = &[
         python_modules: &[],
     },
     AppSignature {
-        id: "app:gemini",
-        display_name: "Gemini (Antigravity)",
+        id: "app:antigravity",
+        display_name: "Antigravity",
+        category: AppCategory::Ide,
+        bundle_ids: &["com.google.antigravity"],
+        mac_app_bundles: &["antigravity"],
+        exact_exe_names: &["antigravity", "agy"],
+        helper_prefixes: &["antigravity"],
+        cli_packages: &[],
+        cli_script_basenames: &["agy", "antigravity"],
+        python_modules: &[],
+    },
+    AppSignature {
+        id: "app:gemini-desktop",
+        display_name: "Gemini",
         category: AppCategory::DesktopApp,
-        bundle_ids: &["com.google.antigravity", "com.google.gemini"],
-        mac_app_bundles: &["gemini", "antigravity"],
-        exact_exe_names: &["gemini", "agy", "antigravity"],
-        helper_prefixes: &["antigravity", "gemini"],
+        bundle_ids: &["com.google.geminimacos", "com.google.gemini"],
+        mac_app_bundles: &["gemini"],
+        exact_exe_names: &["gemini", "gemini-desktop"],
+        helper_prefixes: &["gemini helper", "geminiapplauncher", "geminiwidget"],
         cli_packages: &[],
         cli_script_basenames: &[],
         python_modules: &[],
@@ -150,7 +173,7 @@ pub const APP_SIGNATURES: &[AppSignature] = &[
         id: "app:deepseek-harness",
         display_name: "DeepSeek Harness",
         category: AppCategory::DesktopApp,
-        bundle_ids: &["com.deepseek.chat", "com.deepseek.harness"],
+        bundle_ids: &["com.deepseek.dsh", "com.deepseek.chat", "com.deepseek.harness"],
         mac_app_bundles: &["deepseek", "deepseek harness"],
         exact_exe_names: &["deepseek", "deepseek harness", "dsh"],
         helper_prefixes: &["deepseek"],
@@ -328,19 +351,132 @@ pub const APP_SIGNATURES: &[AppSignature] = &[
     },
 ];
 
+/// Known AI API & IDE copilot domains used for destination-based fallback detection
+/// (catches VS Code extensions like Copilot/Cline/Continue inside `Code Helper (Plugin)` and custom AI scripts).
+pub const KNOWN_AI_DOMAINS: &[&str] = &[
+    "api.openai.com",
+    "chatgpt.com",
+    "ab.chatgpt.com",
+    "api.anthropic.com",
+    "claude.ai",
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "api.deepseek.com",
+    "api.moonshot.cn",
+    "api.moonshot.ai",
+    "dashscope.aliyuncs.com",
+    "open.bigmodel.cn",
+    "api.minimax.chat",
+    "api.z.ai",
+    "openrouter.ai",
+    "api.groq.com",
+    "api.together.xyz",
+    "api.fireworks.ai",
+    "api.cerebras.ai",
+    "api.perplexity.ai",
+    "api.x.ai",
+    "api.mistral.ai",
+    "api.cohere.com",
+    "api.githubcopilot.com",
+    "copilot-proxy.githubusercontent.com",
+    "api.individual.githubcopilot.com",
+    "api.business.githubcopilot.com",
+    "api.enterprise.githubcopilot.com",
+    "api2.cursor.sh",
+    "api3.cursor.sh",
+    "server.codeium.com",
+];
+
+pub fn is_known_ai_domain(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    KNOWN_AI_DOMAINS
+        .iter()
+        .any(|&d| clean == d || clean.ends_with(&format!(".{}", d)))
+}
+
+/// Destination-based fallback grouping for processes that did not match a static signature
+/// (for example VS Code `Code Helper (Plugin)` running Copilot / Cline / Continue, or custom AI scripts).
+pub fn classify_destination_fallback(
+    proc_name: &str,
+    exe_path: &str,
+    destination_host: &str,
+) -> (String, String) {
+    let lower_exe = exe_path.replace('\\', "/").to_ascii_lowercase();
+    let lower_name = proc_name.trim().to_ascii_lowercase();
+    let lower_host = destination_host.trim().to_ascii_lowercase();
+
+    let is_vscode_host = lower_exe.contains("visual studio code")
+        || lower_exe.contains("vscode")
+        || lower_name.starts_with("code helper")
+        || lower_name == "code"
+        || lower_name == "code.exe";
+
+    if is_vscode_host {
+        if lower_host.contains("githubcopilot.com") || lower_host.contains("copilot-proxy.") {
+            return (
+                "app:vscode-copilot".to_string(),
+                "GitHub Copilot (VS Code)".to_string(),
+            );
+        }
+        return (
+            "app:vscode-ai-ext".to_string(),
+            "VS Code AI Extension".to_string(),
+        );
+    }
+
+    let slug: String = lower_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let display = if proc_name.trim().is_empty() {
+        "AI Traffic".to_string()
+    } else {
+        format!("AI Traffic: {}", proc_name.trim())
+    };
+    let id = if slug.is_empty() {
+        "app:ai-traffic".to_string()
+    } else {
+        format!("app:ai-traffic:{}", slug)
+    };
+    (id, display)
+}
+
 static BUNDLE_ID_CACHE: LazyLock<RwLock<HashMap<PathBuf, Option<String>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Layered, data-driven process recognition:
-/// 1. macOS `.app` bundle `CFBundleIdentifier` (from `Info.plist`) or `.app` bundle directory name.
-/// 2. Exact / word-boundary executable name (taking precedence over CLI arguments so `ollama run deepseek-r1` -> Ollama!).
-/// 3. Script interpreter (`node`/`bun`/`deno`/`python*`/`uv`/`npx`) target script path, npm package, or Python `-m` module.
+/// 1. Explicit standalone sub-binary split (`agy` / `antigravity` helper split from Gemini Desktop).
+/// 2. macOS `.app` bundle `CFBundleIdentifier` (from binary or XML `Info.plist`) or `.app` bundle directory name.
+/// 3. Exact / word-boundary executable name (taking precedence over CLI arguments so `ollama run deepseek-r1` -> Ollama!).
+/// 4. Script interpreter (`node`/`bun`/`deno`/`python*`/`uv`/`npx`) target script path, npm package, or Python `-m` module.
 pub fn match_process_signature(
     proc_name: &str,
     exe_path: &str,
     cmd_args: &[String],
 ) -> Option<&'static AppSignature> {
-    // Layer 1a: macOS .app Info.plist CFBundleIdentifier (cached per bundle path)
+    let norm_proc = normalize_exe_name(proc_name);
+    let norm_exe = Path::new(exe_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(normalize_exe_name)
+        .unwrap_or_default();
+
+    // Keep Antigravity (`agy` / `antigravity`) separated from Gemini Desktop even when bundled inside Gemini.app/Contents/Helpers/agy
+    if matches!(norm_proc.as_str(), "agy" | "antigravity")
+        || matches!(norm_exe.as_str(), "agy" | "antigravity")
+    {
+        if let Some(sig) = APP_SIGNATURES.iter().find(|s| s.id == "app:antigravity") {
+            return Some(sig);
+        }
+    }
+
+    // Layer 1a: macOS .app Info.plist CFBundleIdentifier (supports BOTH XML and binary plists; cached per bundle path)
     if let Some(bundle_root) = extract_mac_app_bundle_root(exe_path) {
         if let Some(bundle_id) = read_cached_bundle_id(&bundle_root) {
             let lower_bid = bundle_id.to_ascii_lowercase();
@@ -390,13 +526,6 @@ pub fn match_process_signature(
     }
 
     // Layer 2: Exact / word-boundary executable name (proc_name + basename of exe_path)
-    let norm_proc = normalize_exe_name(proc_name);
-    let norm_exe = Path::new(exe_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(normalize_exe_name)
-        .unwrap_or_default();
-
     for candidate in [&norm_proc, &norm_exe] {
         if candidate.is_empty() {
             continue;
@@ -684,21 +813,15 @@ fn read_cached_bundle_id(bundle_root: &Path) -> Option<String> {
     parsed
 }
 
-/// Fast, dependency-free XML `Info.plist` reader for `CFBundleIdentifier`.
-/// Silently returns `None` for missing or binary plists (Layer 1b `.app` bundle name handles fallback).
+/// Parses `CFBundleIdentifier` from BOTH XML and binary (`bplist00`) macOS `Info.plist` files.
 pub fn parse_cf_bundle_identifier(plist_path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(plist_path).ok()?;
-    let key_marker = "<key>CFBundleIdentifier</key>";
-    let pos = raw.find(key_marker)?;
-    let after_key = &raw[pos + key_marker.len()..];
-    let str_start = after_key.find("<string>")? + "<string>".len();
-    let rest = &after_key[str_start..];
-    let str_end = rest.find("</string>")?;
-    let value = rest[..str_end].trim();
-    if value.is_empty() {
+    let val = plist::Value::from_file(plist_path).ok()?;
+    let dict = val.as_dictionary()?;
+    let bid = dict.get("CFBundleIdentifier")?.as_string()?.trim();
+    if bid.is_empty() {
         None
     } else {
-        Some(value.to_string())
+        Some(bid.to_string())
     }
 }
 
@@ -758,11 +881,11 @@ mod tests {
                 expected: Some(("app:codex", "Codex")),
             },
             Case {
-                label: "node running long nvm @anthropic-ai/claude-code -> Claude",
+                label: "node running long nvm @anthropic-ai/claude-code -> Claude Code",
                 proc_name: "node",
                 exe_path: "/Users/developer/.nvm/versions/node/v22.14.0/bin/node",
                 cmd: &["node", "--max-old-space-size=4096", LONG_NVM_CLAUDE],
-                expected: Some(("app:claude", "Claude")),
+                expected: Some(("app:claude-code", "Claude Code")),
             },
             Case {
                 label: "python3.12 -m aider -> Aider",
@@ -808,18 +931,18 @@ mod tests {
             },
             // --- Positive Desktop / IDE / CLI / Local Model samples ---
             Case {
-                label: "Claude Desktop app",
+                label: "Claude Desktop app stays separate from Claude Code CLI",
                 proc_name: "Claude",
                 exe_path: "/MockApps/Claude.app/Contents/MacOS/Claude",
                 cmd: &[],
-                expected: Some(("app:claude", "Claude")),
+                expected: Some(("app:claude-desktop", "Claude Desktop")),
             },
             Case {
-                label: "Claude CLI binary",
+                label: "Claude CLI binary -> Claude Code",
                 proc_name: "claude",
                 exe_path: "/usr/local/bin/claude",
                 cmd: &["claude", "--dangerously-skip-permissions"],
-                expected: Some(("app:claude", "Claude")),
+                expected: Some(("app:claude-code", "Claude Code")),
             },
             Case {
                 label: "Cursor IDE main",
@@ -836,11 +959,18 @@ mod tests {
                 expected: Some(("app:cursor", "Cursor")),
             },
             Case {
-                label: "Gemini Antigravity agy helper",
+                label: "Gemini Desktop app stays separate from Antigravity",
+                proc_name: "Gemini",
+                exe_path: "/MockApps/Gemini.app/Contents/MacOS/Gemini",
+                cmd: &["/MockApps/Gemini.app/Contents/MacOS/Gemini"],
+                expected: Some(("app:gemini-desktop", "Gemini")),
+            },
+            Case {
+                label: "Antigravity agy helper stays separate from Gemini Desktop",
                 proc_name: "agy",
                 exe_path: "/MockApps/Gemini.app/Contents/Helpers/agy",
                 cmd: &["/MockApps/Gemini.app/Contents/Helpers/agy"],
-                expected: Some(("app:gemini", "Gemini (Antigravity)")),
+                expected: Some(("app:antigravity", "Antigravity")),
             },
             Case {
                 label: "DeepSeek Harness Helper",
@@ -1121,43 +1251,106 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_cf_bundle_identifier_from_info_plist() {
-        let dir = std::env::temp_dir().join(format!(
-            "lucent-plist-test-{}.app/Contents",
-            std::process::id()
-        ));
-        let _ = fs::create_dir_all(&dir);
-        let plist = dir.join("Info.plist");
-        fs::write(
-            &plist,
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0">
-<dict>
-    <key>CFBundleName</key>
-    <string>RenamedBinary</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.openai.chat</string>
-</dict>
-</plist>"#,
-        )
-        .unwrap();
+    fn test_parse_cf_bundle_identifier_from_xml_and_binary_info_plists() {
+        use std::fs;
 
+        let base = std::env::temp_dir().join(format!("lucent-plist-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. XML plist with renamed .app and real macOS Bundle IDs
+        let xml_cases = [
+            ("Renamed1.app", "com.openai.chat", "app:chatgpt", "ChatGPT"),
+            (
+                "Renamed2.app",
+                "com.anthropic.claudefordesktop",
+                "app:claude-desktop",
+                "Claude Desktop",
+            ),
+            (
+                "Renamed3.app",
+                "com.google.GeminiMacOS",
+                "app:gemini-desktop",
+                "Gemini",
+            ),
+            (
+                "Renamed4.app",
+                "com.deepseek.dsh",
+                "app:deepseek-harness",
+                "DeepSeek Harness",
+            ),
+        ];
+
+        for (app_folder, bid, exp_id, exp_name) in xml_cases {
+            let contents = base.join(app_folder).join("Contents");
+            fs::create_dir_all(&contents).unwrap();
+            let plist_path = contents.join("Info.plist");
+            let mut dict = plist::Dictionary::new();
+            dict.insert("CFBundleIdentifier".to_string(), plist::Value::String(bid.to_string()));
+            plist::Value::Dictionary(dict).to_file_xml(&plist_path).unwrap();
+
+            assert_eq!(parse_cf_bundle_identifier(&plist_path).as_deref(), Some(bid));
+            let exe = contents.join("MacOS").join("RenamedBin").to_string_lossy().to_string();
+            let matched = match_process_signature("RenamedBin", &exe, &[]);
+            assert_eq!(matched.map(|s| (s.id, s.display_name)), Some((exp_id, exp_name)));
+        }
+
+        // 2. Binary plist (`bplist00`) MUST also parse CFBundleIdentifier accurately!
+        let bin_contents = base.join("RenamedBinary.app").join("Contents");
+        fs::create_dir_all(&bin_contents).unwrap();
+        let bin_plist = bin_contents.join("Info.plist");
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "CFBundleIdentifier".to_string(),
+            plist::Value::String("ai.elementlabs.lmstudio".to_string()),
+        );
+        plist::Value::Dictionary(dict).to_file_binary(&bin_plist).unwrap();
+
+        let raw_bytes = fs::read(&bin_plist).unwrap();
+        assert!(
+            raw_bytes.starts_with(b"bplist00"),
+            "fixture must actually be a binary plist"
+        );
         assert_eq!(
-            parse_cf_bundle_identifier(&plist).as_deref(),
-            Some("com.openai.chat")
+            parse_cf_bundle_identifier(&bin_plist).as_deref(),
+            Some("ai.elementlabs.lmstudio")
+        );
+        let exe_bin = bin_contents.join("MacOS").join("OpaqueBin").to_string_lossy().to_string();
+        assert_eq!(
+            match_process_signature("OpaqueBin", &exe_bin, &[]).map(|s| (s.id, s.display_name)),
+            Some(("app:lmstudio", "LM Studio"))
         );
 
-        // Even if the executable & .app folder are renamed, CFBundleIdentifier still identifies ChatGPT!
-        let exe_in_renamed_app = dir
-            .join("MacOS")
-            .join("RenamedBinary")
-            .to_string_lossy()
-            .to_string();
-        let matched = match_process_signature("RenamedBinary", &exe_in_renamed_app, &[]);
-        assert_eq!(matched.map(|s| (s.id, s.display_name)), Some(("app:chatgpt", "ChatGPT")));
+        let _ = fs::remove_dir_all(&base);
+    }
 
-        if let Some(app_dir) = dir.parent() {
-            let _ = fs::remove_dir_all(app_dir);
-        }
+    #[test]
+    fn test_destination_fallback_classifies_vscode_extensions_and_unknown_ai_traffic() {
+        assert!(is_known_ai_domain("api.anthropic.com"));
+        assert!(is_known_ai_domain("api.githubcopilot.com"));
+        assert!(is_known_ai_domain("sub.api.openai.com"));
+        assert!(!is_known_ai_domain("example.com"));
+
+        assert_eq!(
+            classify_destination_fallback(
+                "Code Helper (Plugin)",
+                "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+                "api.githubcopilot.com"
+            ),
+            ("app:vscode-copilot".to_string(), "GitHub Copilot (VS Code)".to_string())
+        );
+
+        assert_eq!(
+            classify_destination_fallback(
+                "Code Helper (Plugin)",
+                "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+                "api.anthropic.com"
+            ),
+            ("app:vscode-ai-ext".to_string(), "VS Code AI Extension".to_string())
+        );
+
+        assert_eq!(
+            classify_destination_fallback("my-agent", "/usr/local/bin/my-agent", "api.openai.com"),
+            ("app:ai-traffic:my-agent".to_string(), "AI Traffic: my-agent".to_string())
+        );
     }
 }

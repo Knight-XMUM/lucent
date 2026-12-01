@@ -1,3 +1,4 @@
+pub mod ai_destinations;
 pub mod app_signatures;
 pub mod cmd_timeout;
 pub mod controls;

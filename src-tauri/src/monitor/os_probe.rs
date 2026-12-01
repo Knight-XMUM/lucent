@@ -1,5 +1,6 @@
+use crate::monitor::ai_destinations::{is_ai_destination_host, AiDestinationResolver};
 pub use crate::monitor::app_signatures::classify_canonical_app;
-use crate::monitor::app_signatures::match_process_signature;
+use crate::monitor::app_signatures::{classify_destination_fallback, match_process_signature};
 use crate::monitor::cmd_timeout::run_command_with_timeout;
 use crate::monitor::controls::{ControlJournal, StoppedProcessRecord};
 use crate::monitor::docker_probe::{ContainerInfo, DockerProbe, DockerSnapshot};
@@ -156,6 +157,7 @@ pub struct OsProbe {
     stopped_pids: RwLock<HashMap<u32, StoppedProcessRecord>>,
     pid_last_route: RwLock<HashMap<u32, (PeerRouteInfo, Instant)>>,
     dns_cache: DnsCache,
+    ai_destinations: AiDestinationResolver,
 }
 
 impl Default for OsProbe {
@@ -178,6 +180,7 @@ impl OsProbe {
             stopped_pids: RwLock::new(HashMap::new()),
             pid_last_route: RwLock::new(HashMap::new()),
             dns_cache: DnsCache::default(),
+            ai_destinations: AiDestinationResolver::new(),
         }
     }
 
@@ -252,25 +255,55 @@ impl OsProbe {
             tracked_pids.insert(pid);
         }
 
-        // 3. Include any process actively connected to our local router, a Docker mapped port, or a registered provider host/port
+        // 3. Include any process actively connected to our local router, a Docker mapped port,
+        // a registered provider host/port, OR a known AI API destination (via DNS IP cache or Clash/mihomo TUN Fake-IP map).
         let provider_hosts: Vec<(String, &RoutingProvider)> = providers
             .iter()
             .filter(|p| p.enabled)
             .map(|p| (extract_host_from_url(&p.upstream_url).to_lowercase(), p))
             .collect();
+        let extra_provider_host_names: Vec<String> =
+            provider_hosts.iter().map(|(h, _)| h.clone()).collect();
+        self.ai_destinations
+            .ensure_dns_refreshed(&extra_provider_host_names);
+
+        if raw_conns.iter().any(|c| is_tun_fake_ip(&c.remote_addr)) {
+            self.ai_destinations.refresh_clash_if_needed();
+        }
+
+        let mut pid_destination_ai_host: HashMap<u32, String> = HashMap::new();
 
         for conn in &raw_conns {
             let docker_hit = is_loopback_addr(&conn.remote_addr)
                 && extract_port_from_addr(&conn.remote_addr)
                     .map(|p| docker_snap.host_port_to_container.contains_key(&p))
                     .unwrap_or(false);
+            let destination_host = if is_tun_fake_ip(&conn.remote_addr) {
+                self.ai_destinations
+                    .lookup_clash_host(&conn.local_addr, &conn.remote_addr)
+            } else if !is_router_addr(&conn.remote_addr, listen_addr) {
+                self.ai_destinations.lookup_known_ip(&conn.remote_addr)
+            } else {
+                None
+            };
+            let ai_dest_hit = destination_host
+                .as_deref()
+                .map(|h| is_ai_destination_host(h, &extra_provider_host_names))
+                .unwrap_or(false);
+
             if (is_router_addr(&conn.remote_addr, listen_addr)
                 || is_known_local_model_port(&conn.remote_addr)
                 || docker_hit
+                || ai_dest_hit
                 || match_provider_for_remote(&conn.remote_addr, &provider_hosts).is_some())
                 && proc_map.contains_key(&conn.pid)
             {
                 tracked_pids.insert(conn.pid);
+                if ai_dest_hit {
+                    if let Some(host) = destination_host {
+                        pid_destination_ai_host.entry(conn.pid).or_insert(host);
+                    }
+                }
             }
         }
 
@@ -333,16 +366,22 @@ impl OsProbe {
             if let Some(g) = inherited {
                 pid_groups.insert(pid, g);
             } else if let Some(info) = proc_map.get(&pid) {
-                let slug = normalize_slug(&info.name);
-                let id = format!(
-                    "app:{}",
-                    if slug.is_empty() {
-                        format!("pid-{}", pid)
-                    } else {
-                        slug
-                    }
-                );
-                pid_groups.insert(pid, (id, info.name.clone()));
+                if let Some(ai_host) = pid_destination_ai_host.get(&pid) {
+                    let (id, display) =
+                        classify_destination_fallback(&info.name, &info.exe_path, ai_host);
+                    pid_groups.insert(pid, (id, display));
+                } else {
+                    let slug = normalize_slug(&info.name);
+                    let id = format!(
+                        "app:{}",
+                        if slug.is_empty() {
+                            format!("pid-{}", pid)
+                        } else {
+                            slug
+                        }
+                    );
+                    pid_groups.insert(pid, (id, info.name.clone()));
+                }
             }
         }
 
@@ -447,10 +486,15 @@ impl OsProbe {
 
             let tun_fake = is_tun_fake_ip(&conn.remote_addr);
             let is_router_conn = is_router_addr(&conn.remote_addr, listen_addr);
-            let resolved_host = if tun_fake || is_router_conn {
+            let resolved_host = if is_router_conn {
                 None
+            } else if tun_fake {
+                self.ai_destinations
+                    .lookup_clash_host(&conn.local_addr, &conn.remote_addr)
             } else {
-                self.dns_cache.lookup_non_blocking(&conn.remote_addr)
+                self.ai_destinations
+                    .lookup_known_ip(&conn.remote_addr)
+                    .or_else(|| self.dns_cache.lookup_non_blocking(&conn.remote_addr))
             };
 
             let (via, target_id, target_label, matched_prov_opt, actual_route_opt) =

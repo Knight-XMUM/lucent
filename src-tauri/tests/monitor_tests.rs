@@ -602,8 +602,20 @@ fn test_canonical_app_grouping_and_tun_fake_ip_detection() {
         ))
     );
     assert_eq!(
-        classify_canonical_app("agy", "/Applications/Gemini.app/Contents/Helpers/agy"),
-        Some(("app:gemini".to_string(), "Gemini (Antigravity)".to_string()))
+        classify_canonical_app("agy", "/MockApps/Gemini.app/Contents/Helpers/agy"),
+        Some(("app:antigravity".to_string(), "Antigravity".to_string()))
+    );
+    assert_eq!(
+        classify_canonical_app("Gemini", "/MockApps/Gemini.app/Contents/MacOS/Gemini"),
+        Some(("app:gemini-desktop".to_string(), "Gemini".to_string()))
+    );
+    assert_eq!(
+        classify_canonical_app("Claude", "/MockApps/Claude.app/Contents/MacOS/Claude"),
+        Some(("app:claude-desktop".to_string(), "Claude Desktop".to_string()))
+    );
+    assert_eq!(
+        classify_canonical_app("claude", "/usr/local/bin/claude"),
+        Some(("app:claude-code".to_string(), "Claude Code".to_string()))
     );
     assert_eq!(
         classify_canonical_app("magpie-bun", ""),
