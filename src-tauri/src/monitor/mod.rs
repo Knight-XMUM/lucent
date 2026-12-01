@@ -535,7 +535,7 @@ static RE_PEM_PRIVATE_KEY: LazyLock<BytesRegex> = LazyLock::new(|| {
 });
 
 static RE_HEX_PRIVATE_KEY: LazyLock<BytesRegex> = LazyLock::new(|| {
-    BytesRegex::new(r"(?i-u)(?:private[_\-\s]?key|priv[_\-]?key|secret[_\-\s]?key|wallet[_\-\s]?key|mnemonic)\s*[:=]\s*['\x22]?(?:0x)?[0-9a-f]{64}")
+    BytesRegex::new(r"(?i-u)(?:private[_\-\s]?key|priv[_\-]?key|secret[_\-\s]?key|wallet[_\-\s]?key)\s*[:=]\s*['\x22]?(?:0x)?[0-9a-f]{64}")
         .expect("valid hex private key regex")
 });
 

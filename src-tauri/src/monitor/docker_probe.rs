@@ -759,6 +759,66 @@ impl DockerProbe {
         self.invalidate_cache();
     }
 
+    /// Deadlock-free emergency restore for fatal panic hooks.
+    /// Uses `try_write()` with disk WAL fallback and a bounded 2s timeout per command.
+    pub fn try_restore_controls_nonblocking(&self) {
+        let mut paused_ids: Vec<String> = match self.paused_containers.try_write() {
+            Ok(mut g) => g.drain().collect(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().drain().collect(),
+            Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+        };
+        let mut disconnected: Vec<(String, String)> = match self.disconnected_networks.try_write() {
+            Ok(mut g) => g.drain().collect(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().drain().collect(),
+            Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+        };
+
+        if paused_ids.is_empty() && disconnected.is_empty() {
+            if let Some(disk) = self.journal.as_ref().and_then(|j| j.read_disk_for_emergency()) {
+                paused_ids = disk
+                    .paused_containers
+                    .into_iter()
+                    .map(|r| r.container_id)
+                    .collect();
+                disconnected = disk
+                    .disconnected_networks
+                    .into_iter()
+                    .map(|r| (r.container_id, r.network_name))
+                    .collect();
+            }
+        }
+
+        if paused_ids.is_empty() && disconnected.is_empty() {
+            return;
+        }
+
+        let Some(ref bin) = self.docker_bin else {
+            return;
+        };
+
+        let emergency_timeout = Duration::from_secs(2);
+        for cid in paused_ids {
+            if let Ok(clean_id) = validate_container_id(&cid) {
+                let _ = run_command_with_timeout(
+                    bin.as_os_str(),
+                    &["unpause", &clean_id],
+                    emergency_timeout,
+                );
+            }
+        }
+        for (cid, net_name) in disconnected {
+            if let (Ok(clean_id), Ok(clean_net)) =
+                (validate_container_id(&cid), validate_network_name(&net_name))
+            {
+                let _ = run_command_with_timeout(
+                    bin.as_os_str(),
+                    &["network", "connect", &clean_net, &clean_id],
+                    emergency_timeout,
+                );
+            }
+        }
+    }
+
     /// Startup crash recovery: unpause and reconnect containers recorded in a stale `ControlJournal` WAL.
     pub fn recover_from_records(
         &self,

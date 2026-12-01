@@ -772,6 +772,8 @@ impl OsProbe {
 
     /// Register an arbitrary live PID in `tracked_identities` with its real OS `(pid, start_time, name)`.
     /// Intended for clean integration tests exercising real process controls without relying on AI keyword names.
+    /// Excluded from release binaries.
+    #[cfg(any(test, debug_assertions))]
     pub fn register_tracked_pid_for_test(&self, pid: u32) -> Result<(), String> {
         let target = sysinfo::Pid::from_u32(pid);
         let identity = {
@@ -1165,6 +1167,51 @@ impl OsProbe {
 
             if let Some(ref journal) = self.journal {
                 journal.remove_stopped_process(rec.pid);
+            }
+        }
+    }
+
+    /// Deadlock-free emergency restore for fatal panic hooks.
+    /// Never blocks on `self.stopped_pids` or `self.system` (falls back to reading the disk WAL
+    /// and uses a fresh local `sysinfo::System` instance so same-thread lock re-entry cannot deadlock).
+    pub fn try_restore_stopped_processes_nonblocking(&self) {
+        let records: Vec<StoppedProcessRecord> = match self.stopped_pids.try_write() {
+            Ok(mut guard) => guard.drain().map(|(_, rec)| rec).collect(),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                poisoned.into_inner().drain().map(|(_, rec)| rec).collect()
+            }
+            Err(std::sync::TryLockError::WouldBlock) => self
+                .journal
+                .as_ref()
+                .and_then(|j| j.read_disk_for_emergency())
+                .map(|c| c.stopped_processes)
+                .unwrap_or_default(),
+        };
+
+        if records.is_empty() {
+            return;
+        }
+
+        let self_pid = std::process::id();
+        let pids: Vec<sysinfo::Pid> = records
+            .iter()
+            .map(|r| sysinfo::Pid::from_u32(r.pid))
+            .collect();
+        let mut local_sys = System::new();
+        local_sys.refresh_processes(ProcessesToUpdate::Some(&pids));
+
+        for rec in records {
+            if rec.pid > 1 && rec.pid != self_pid {
+                let live_st = local_sys
+                    .process(sysinfo::Pid::from_u32(rec.pid))
+                    .map(|p| p.start_time());
+                if live_st == Some(rec.start_time) {
+                    #[cfg(unix)]
+                    {
+                        // SAFETY: Verified live PID + start_time match for process stopped by Lucent.
+                        let _ = unsafe { libc::kill(rec.pid as libc::pid_t, libc::SIGCONT) };
+                    }
+                }
             }
         }
     }
@@ -3032,5 +3079,58 @@ mod tests {
         unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGKILL);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_try_restore_stopped_processes_nonblocking_does_not_deadlock_while_system_locked() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lucent-panic-nonblock-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let wal_path = tmp_dir.join("active_controls.json");
+        let journal = Arc::new(ControlJournal::with_path(Some(wal_path)));
+        let probe = OsProbe::with_journal(Some(journal));
+
+        let out = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!"])
+            .output()
+            .expect("spawn detached sleep");
+        let pid: u32 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("parse detached sleep pid");
+        std::thread::sleep(Duration::from_millis(50));
+
+        probe
+            .register_tracked_pid_for_test(pid)
+            .expect("register detached pid");
+        probe.set_process_stopped(pid, true).expect("stop detached pid");
+
+        // Hold BOTH `probe.system.write()` and `probe.stopped_pids.write()` on the SAME thread
+        // (simulating a panic while holding locks) and verify non-blocking restore still resumes via disk WAL without deadlocking!
+        {
+            let _sys_guard = probe.system.write().unwrap();
+            let _stop_guard = probe.stopped_pids.write().unwrap();
+            probe.try_restore_stopped_processes_nonblocking();
+        }
+
+        std::thread::sleep(Duration::from_millis(40));
+        {
+            let mut sys = System::new();
+            let target = sysinfo::Pid::from_u32(pid);
+            sys.refresh_processes(ProcessesToUpdate::Some(&[target]));
+            let proc_entry = sys.process(target).expect("process still alive");
+            assert!(
+                !is_process_stopped_os(pid, proc_entry),
+                "nonblocking emergency restore must resume stopped process even when locks are held on same thread"
+            );
+        }
+
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

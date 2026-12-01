@@ -1704,6 +1704,7 @@ fn test_exit_and_crash_recovery_restores_frozen_process() {
 
     let stale_controls = PersistedControls {
         owner_pid: 999_999_999,
+        owner_start_time: 1,
         stopped_processes: vec![StoppedProcessRecord {
             pid,
             start_time: real_start_time,
@@ -1913,4 +1914,56 @@ fn test_command_timeout_kills_stalled_subprocess() {
         "timed-out subprocess took too long to terminate: {:?}",
         elapsed
     );
+}
+
+#[tokio::test]
+async fn test_proxy_routes_validate_host_header_against_dns_rebinding() {
+    let upstream_base = spawn_test_upstream().await;
+    let state = Arc::new(AppState::for_test());
+    state
+        .providers
+        .upsert(UpsertProviderInput {
+            slug: "test-host-guard".to_string(),
+            name: "Test Host Guard".to_string(),
+            protocol: ProtocolKind::Openai,
+            upstream_url: upstream_base,
+            is_default: false,
+            block_on_secret: false,
+        })
+        .expect("register provider");
+
+    let router = build_router(state);
+
+    // 1. External / DNS-rebinding Host header must be rejected with 403 Forbidden
+    let evil_req = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("/p/test-host-guard/v1/chat/completions")
+        .header("host", "evil.com:3425")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"model":"gpt-4o"}"#))
+        .unwrap();
+    let evil_resp = router.clone().oneshot(evil_req).await.unwrap();
+    assert_eq!(evil_resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Allowed loopback & Docker host-gateway aliases succeed with 200 OK
+    for valid_host in [
+        "127.0.0.1:3425",
+        "localhost:3425",
+        "host.docker.internal:3425",
+    ] {
+        let ok_req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/p/test-host-guard/v1/chat/completions")
+            .header("host", valid_host)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"model":"gpt-4o"}"#))
+            .unwrap();
+        let ok_resp = router.clone().oneshot(ok_req).await.unwrap();
+        assert_eq!(
+            ok_resp.status(),
+            StatusCode::OK,
+            "valid proxy Host '{}' must be allowed",
+            valid_host
+        );
+    }
 }

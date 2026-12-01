@@ -83,11 +83,21 @@ fn generate_random_hex(byte_len: usize) -> String {
     out
 }
 
-fn resolve_monitor_token() -> String {
+fn resolve_monitor_token(http_admin_enabled: bool) -> String {
     if let Ok(raw) = std::env::var("LUCENT_ADMIN_TOKEN") {
         let trimmed = raw.trim();
         if trimmed.len() >= 32 {
             return trimmed.to_string();
+        }
+        tracing::warn!(
+            "Ignoring LUCENT_ADMIN_TOKEN: must be at least 32 characters (got {}); generating a random 64-char session token instead",
+            trimmed.len()
+        );
+        if http_admin_enabled {
+            eprintln!(
+                "[Lucent] WARNING: Ignoring LUCENT_ADMIN_TOKEN (must be >= 32 characters, got {}); using a generated per-session token instead.",
+                trimmed.len()
+            );
         }
     }
     generate_random_hex(32)
@@ -221,15 +231,18 @@ impl AppState {
         Self::with_config(ProviderRegistry::new(), journal, http_admin_enabled)
     }
 
+    #[cfg(any(test, debug_assertions))]
     pub fn for_test() -> Self {
         let journal = Arc::new(ControlJournal::in_memory());
         Self::with_config(ProviderRegistry::in_memory(), journal, true)
     }
 
+    #[cfg(any(test, debug_assertions))]
     pub fn for_test_with_journal(journal: ControlJournal) -> Self {
         Self::with_config(ProviderRegistry::in_memory(), Arc::new(journal), true)
     }
 
+    #[cfg(any(test, debug_assertions))]
     pub fn for_test_with_http_admin(enable_http_admin: bool) -> Self {
         let journal = Arc::new(ControlJournal::in_memory());
         Self::with_config(ProviderRegistry::in_memory(), journal, enable_http_admin)
@@ -255,7 +268,7 @@ impl AppState {
             http_client,
             journal,
             http_admin_enabled,
-            monitor_token: resolve_monitor_token(),
+            monitor_token: resolve_monitor_token(http_admin_enabled),
             instance_id: generate_random_hex(16),
             blocked_targets: RwLock::new(HashSet::new()),
             burst_tracker: RwLock::new(BurstTracker::new()),
@@ -282,6 +295,8 @@ impl AppState {
 
     /// Inject synthetic `AppGroupNode`s and `ProcessNode`s into the cached OS snapshot
     /// for deterministic testing of `BlockWholePipeline` and burst-control paths without `lsof`.
+    /// Excluded from release binaries.
+    #[cfg(any(test, debug_assertions))]
     pub fn inject_cached_os_for_test(
         &self,
         app_groups: Vec<AppGroupNode>,
@@ -566,6 +581,13 @@ impl AppState {
         self.os_probe.restore_all_stopped_processes();
         self.docker_probe.restore_all_controls();
         self.journal.clear_all();
+    }
+
+    /// Deadlock-free emergency restore for fatal panic hooks (uses `try_lock` + disk WAL fallback only).
+    pub fn try_restore_all_controls_nonblocking(&self) {
+        self.os_probe.try_restore_stopped_processes_nonblocking();
+        self.docker_probe.try_restore_controls_nonblocking();
+        self.journal.try_clear_all_nonblocking();
     }
 
     /// Trigger on-demand Docker `/proc/net/tcp` probing for selected (or all AI-related) containers
@@ -1022,6 +1044,65 @@ async fn monitor_admin_guard(
     next.run(req).await
 }
 
+/// Defense-in-depth Host validation for proxy routes (`/p/*`, `/v1/*`, `/api/*`):
+/// rejects external/DNS-rebinding `Host` headers while permitting loopback and Docker host-gateway aliases.
+async fn proxy_host_guard(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let listen_addr = state.actual_listen_addr();
+    let Some(port) = extract_port_from_addr(&listen_addr) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Forbidden proxy host header" })),
+        )
+            .into_response();
+    };
+
+    let has_connect_info = req.extensions().get::<ConnectInfo<SocketAddr>>().is_some();
+    match req.headers().get(axum::http::header::HOST) {
+        Some(host_val) => {
+            let allowed_hosts = [
+                format!("127.0.0.1:{}", port),
+                format!("localhost:{}", port),
+                format!("[::1]:{}", port),
+                format!("host.docker.internal:{}", port),
+                format!("host.containers.internal:{}", port),
+                "127.0.0.1".to_string(),
+                "localhost".to_string(),
+                "[::1]".to_string(),
+                "host.docker.internal".to_string(),
+                "host.containers.internal".to_string(),
+            ];
+            let host_ok = host_val
+                .to_str()
+                .ok()
+                .map(|s| allowed_hosts.contains(&s.trim().to_ascii_lowercase()))
+                .unwrap_or(false);
+            if !host_ok {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Forbidden proxy host header" })),
+                )
+                    .into_response();
+            }
+        }
+        None if has_connect_info => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Forbidden proxy host header" })),
+            )
+                .into_response();
+        }
+        None => {
+            // In-process `oneshot` test without ConnectInfo/Host header.
+        }
+    }
+
+    next.run(req).await
+}
+
 /// Build the Axum router:
 /// - Management endpoints strictly under `/_monitor/*` (mounted ONLY when `state.is_http_admin_enabled()`,
 ///   guarded by strict Host/Origin/Bearer auth and 256 KiB body limit)
@@ -1070,7 +1151,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/p/:slug/*rest", any(proxy_by_slug))
         .route("/v1/*rest", any(proxy_default_v1))
         .route("/api/*rest", any(proxy_default_api))
-        .layer(DefaultBodyLimit::max(max_proxy_body_bytes()));
+        .layer(DefaultBodyLimit::max(max_proxy_body_bytes()))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            proxy_host_guard,
+        ));
 
     let mut router = proxy_router;
 
@@ -1147,6 +1232,13 @@ pub async fn start_gateway_server(state: Arc<AppState>) -> std::io::Result<()> {
         bound_addr,
         state.is_http_admin_enabled()
     );
+    if state.is_http_admin_enabled() {
+        eprintln!(
+            "[Lucent] HTTP admin API enabled on http://{}/_monitor/*\n[Lucent] Admin Bearer token: {}",
+            bound_addr,
+            state.monitor_token()
+        );
+    }
 
     let app = build_router(state);
     axum::serve(

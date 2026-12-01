@@ -2,6 +2,7 @@ pub mod gateway;
 pub mod monitor;
 
 use crate::gateway::{start_gateway_server, AppState};
+use crate::monitor::controls::SingleInstanceLock;
 use crate::monitor::{ChainHopAction, MonitorSnapshot, UpsertProviderInput};
 use std::sync::Arc;
 use tauri::{Emitter, RunEvent, State};
@@ -119,16 +120,39 @@ pub fn run() {
         .with_env_filter("lucent=info,info")
         .try_init();
 
+    // Enforce single running instance before touching `~/.lucent/active_controls.json` so a second instance
+    // (e.g. installed app + `npm run tauri dev`) cannot undo the first instance's active freezes.
+    let instance_lock = match SingleInstanceLock::acquire_default() {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::error!("{}", err);
+            eprintln!("Lucent: {}", err);
+            return;
+        }
+    };
+
     let app_state = Arc::new(AppState::new());
 
-    // Recover any stale frozen processes or paused/disconnected Docker containers left by a prior crash
+    // Recover any stale frozen processes or paused/disconnected Docker containers left by a dead prior instance
     app_state.recover_stale_controls();
 
-    // Install panic hook wrapping previous hook to guarantee reversible controls are restored on panic
+    // Install panic hook:
+    // - In release builds (`panic = "abort"`), every panic is fatal -> perform lock-free/try_lock emergency restore.
+    // - In debug/unwind builds, Tokio catches background task panics while the app keeps running -> only restore on
+    //   fatal main-thread panics so caught background panics never silently unfreeze active controls.
     let panic_state = app_state.clone();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        panic_state.restore_all_controls();
+        let is_fatal_panic = cfg!(panic = "abort")
+            || std::thread::current().name() == Some("main");
+        if is_fatal_panic {
+            panic_state.try_restore_all_controls_nonblocking();
+        } else {
+            tracing::error!(
+                "Caught non-fatal background thread panic; preserving active controls: {}",
+                info
+            );
+        }
         prev_hook(info);
     }));
 
@@ -194,6 +218,7 @@ pub fn run() {
         .expect("error while building Lucent Tauri application");
 
     app.run(move |_app_handle, event| {
+        let _keep_lock_alive = &instance_lock;
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
             exit_state.shutdown();
         }

@@ -1,11 +1,117 @@
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use sysinfo::{ProcessesToUpdate, System};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static SELF_START_TIME: OnceLock<u64> = OnceLock::new();
+
+pub fn current_process_start_time() -> u64 {
+    *SELF_START_TIME.get_or_init(|| {
+        let self_pid = sysinfo::Pid::from_u32(std::process::id());
+        let mut sys = System::new();
+        sys.refresh_processes(ProcessesToUpdate::Some(&[self_pid]));
+        sys.process(self_pid).map(|p| p.start_time()).unwrap_or(0)
+    })
+}
+
+/// Verify whether `pid` (optionally matching `expected_start_time`) is still alive in the OS.
+/// Returns `false` if the process has exited or its PID was recycled (different `start_time`).
+pub fn is_process_still_alive(pid: u32, expected_start_time: u64) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let target = sysinfo::Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::Some(&[target]));
+    match sys.process(target) {
+        None => false,
+        Some(proc_entry) => {
+            if expected_start_time > 0 {
+                proc_entry.start_time() == expected_start_time
+            } else {
+                // Legacy WAL record without owner_start_time: conservative check — assume alive while PID exists.
+                true
+            }
+        }
+    }
+}
+
+/// Cross-platform OS-enforced single-instance advisory lock (`~/.lucent/lucent.lock`, 0600).
+/// Automatically released by the kernel on process exit or crash (including `SIGKILL`).
+pub struct SingleInstanceLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl SingleInstanceLock {
+    pub fn acquire_default() -> Result<Self, String> {
+        let path = dirs::home_dir()
+            .ok_or_else(|| "Unable to locate home directory for single-instance lock".to_string())?
+            .join(".lucent")
+            .join("lucent.lock");
+        Self::acquire(path)
+    }
+
+    pub fn acquire(path: PathBuf) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create lock directory {}: {}", parent.display(), e))?;
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Exclusive sharing mode prevents a second instance from opening the lock file.
+            opts.share_mode(0);
+        }
+
+        let mut file = opts.open(&path).map_err(|e| {
+            format!(
+                "Another Lucent instance may already be running (failed to open lock {}): {}",
+                path.display(),
+                e
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: Valid open file descriptor; non-blocking advisory exclusive lock.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "Another Lucent instance is already running (lock held on {}): {}",
+                    path.display(),
+                    err
+                ));
+            }
+        }
+
+        let _ = file.set_len(0);
+        let _ = writeln!(file, "{}", std::process::id());
+        let _ = file.sync_all();
+
+        Ok(Self { _file: file, path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +143,8 @@ pub struct DisconnectedNetworkRecord {
 #[serde(rename_all = "camelCase")]
 pub struct PersistedControls {
     pub owner_pid: u32,
+    #[serde(default)]
+    pub owner_start_time: u64,
     pub stopped_processes: Vec<StoppedProcessRecord>,
     pub paused_containers: Vec<PausedContainerRecord>,
     pub disconnected_networks: Vec<DisconnectedNetworkRecord>,
@@ -68,6 +176,7 @@ impl ControlJournal {
             path,
             inner: Mutex::new(PersistedControls {
                 owner_pid: std::process::id(),
+                owner_start_time: current_process_start_time(),
                 ..PersistedControls::default()
             }),
         }
@@ -80,6 +189,7 @@ impl ControlJournal {
     pub fn record_stopped_process(&self, rec: StoppedProcessRecord) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.owner_pid = std::process::id();
+            guard.owner_start_time = current_process_start_time();
             guard.stopped_processes.retain(|r| r.pid != rec.pid);
             guard.stopped_processes.push(rec);
             self.persist_locked(&guard);
@@ -89,6 +199,7 @@ impl ControlJournal {
     pub fn remove_stopped_process(&self, pid: u32) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.owner_pid = std::process::id();
+            guard.owner_start_time = current_process_start_time();
             guard.stopped_processes.retain(|r| r.pid != pid);
             self.persist_locked(&guard);
         }
@@ -97,6 +208,7 @@ impl ControlJournal {
     pub fn record_paused_container(&self, rec: PausedContainerRecord) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.owner_pid = std::process::id();
+            guard.owner_start_time = current_process_start_time();
             guard
                 .paused_containers
                 .retain(|r| r.container_id != rec.container_id);
@@ -108,6 +220,7 @@ impl ControlJournal {
     pub fn remove_paused_container(&self, container_id: &str) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.owner_pid = std::process::id();
+            guard.owner_start_time = current_process_start_time();
             guard
                 .paused_containers
                 .retain(|r| r.container_id != container_id);
@@ -118,6 +231,7 @@ impl ControlJournal {
     pub fn record_disconnected_network(&self, rec: DisconnectedNetworkRecord) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.owner_pid = std::process::id();
+            guard.owner_start_time = current_process_start_time();
             guard
                 .disconnected_networks
                 .retain(|r| r.container_id != rec.container_id);
@@ -129,6 +243,7 @@ impl ControlJournal {
     pub fn remove_disconnected_network(&self, container_id: &str) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.owner_pid = std::process::id();
+            guard.owner_start_time = current_process_start_time();
             guard
                 .disconnected_networks
                 .retain(|r| r.container_id != container_id);
@@ -136,7 +251,8 @@ impl ControlJournal {
         }
     }
 
-    /// Read a stale WAL left by a previous Lucent process (`owner_pid != current PID` and non-empty).
+    /// Read a stale WAL left by a *dead* previous Lucent process (`owner_pid != current PID`,
+    /// verified no longer alive via OS process check, and non-empty).
     pub fn load_stale_for_recovery(&self) -> Option<PersistedControls> {
         let path = self.path.as_ref()?;
         if !path.is_file() {
@@ -147,7 +263,25 @@ impl ControlJournal {
         if parsed.owner_pid == std::process::id() || parsed.is_empty() {
             return None;
         }
+        if is_process_still_alive(parsed.owner_pid, parsed.owner_start_time) {
+            tracing::warn!(
+                "Skipping stale WAL recovery for {}: owner PID {} is still alive",
+                path.display(),
+                parsed.owner_pid
+            );
+            return None;
+        }
         Some(parsed)
+    }
+
+    /// Lock-free disk read used by emergency panic teardown when an in-memory mutex may be held by the panicking thread.
+    pub fn read_disk_for_emergency(&self) -> Option<PersistedControls> {
+        let path = self.path.as_ref()?;
+        if !path.is_file() {
+            return None;
+        }
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str(&raw).ok()
     }
 
     pub fn snapshot_controls(&self) -> PersistedControls {
@@ -156,6 +290,7 @@ impl ControlJournal {
             .map(|g| g.clone())
             .unwrap_or_else(|_| PersistedControls {
                 owner_pid: std::process::id(),
+                owner_start_time: current_process_start_time(),
                 ..PersistedControls::default()
             })
     }
@@ -163,12 +298,27 @@ impl ControlJournal {
     pub fn clear_all(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.owner_pid = std::process::id();
+            guard.owner_start_time = current_process_start_time();
             guard.stopped_processes.clear();
             guard.paused_containers.clear();
             guard.disconnected_networks.clear();
             if let Some(ref path) = self.path {
                 let _ = fs::remove_file(path);
             }
+        }
+    }
+
+    /// Non-blocking WAL clear for emergency panic teardown (never blocks if the panicking thread holds `inner`).
+    pub fn try_clear_all_nonblocking(&self) {
+        if let Ok(mut guard) = self.inner.try_lock() {
+            guard.owner_pid = std::process::id();
+            guard.owner_start_time = current_process_start_time();
+            guard.stopped_processes.clear();
+            guard.paused_containers.clear();
+            guard.disconnected_networks.clear();
+        }
+        if let Some(ref path) = self.path {
+            let _ = fs::remove_file(path);
         }
     }
 
@@ -302,6 +452,91 @@ mod tests {
         journal.clear_all();
         assert!(!wal_path.exists());
         assert!(journal.snapshot_controls().is_empty());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_single_instance_lock_prevents_concurrent_acquire_and_releases_on_drop() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lucent-lock-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let lock_path = tmp_dir.join("lucent.lock");
+
+        let first = SingleInstanceLock::acquire(lock_path.clone()).expect("first lock succeeds");
+        assert!(
+            SingleInstanceLock::acquire(lock_path.clone()).is_err(),
+            "second concurrent acquire must fail while first lock is held"
+        );
+
+        drop(first);
+        let second =
+            SingleInstanceLock::acquire(lock_path.clone()).expect("lock must succeed after drop");
+        drop(second);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_load_stale_for_recovery_skips_live_owner_pid_and_recovers_after_exit() {
+        use std::process::{Command, Stdio};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lucent-liveness-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let wal_path = tmp_dir.join("active_controls.json");
+
+        let mut owner_child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy live owner process");
+        let owner_pid = owner_child.id();
+
+        let mut sys = System::new();
+        let pid_key = sysinfo::Pid::from_u32(owner_pid);
+        sys.refresh_processes(ProcessesToUpdate::Some(&[pid_key]));
+        let owner_start_time = sys
+            .process(pid_key)
+            .map(|p| p.start_time())
+            .unwrap_or(0);
+
+        let wal = PersistedControls {
+            owner_pid,
+            owner_start_time,
+            stopped_processes: vec![StoppedProcessRecord {
+                pid: 4242,
+                start_time: 1700000000,
+                name: "claude".to_string(),
+                auto_frozen: false,
+                frozen_at_ms: 123,
+            }],
+            paused_containers: Vec::new(),
+            disconnected_networks: Vec::new(),
+        };
+        atomic_write_json_0600(&wal_path, &wal).unwrap();
+
+        let journal = ControlJournal::with_path(Some(wal_path.clone()));
+        assert!(
+            journal.load_stale_for_recovery().is_none(),
+            "WAL owned by a still-live process MUST NOT be treated as stale"
+        );
+
+        let _ = owner_child.kill();
+        let _ = owner_child.wait();
+
+        let recovered = journal
+            .load_stale_for_recovery()
+            .expect("WAL should recover once owner PID has exited");
+        assert_eq!(recovered.owner_pid, owner_pid);
+        assert_eq!(recovered.stopped_processes.len(), 1);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
