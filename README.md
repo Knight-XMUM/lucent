@@ -12,6 +12,10 @@
   Built with Rust, Tauri v2, and React · 100% local (`127.0.0.1`) · Zero cloud · Zero telemetry
 </p>
 
+<p align="center">
+  <img src="./assets/preview.png" width="960" alt="Lucent desktop monitor preview" />
+</p>
+
 ---
 
 ## What Lucent Does
