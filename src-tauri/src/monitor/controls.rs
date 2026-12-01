@@ -295,6 +295,23 @@ impl ControlJournal {
             })
     }
 
+    /// Replace the journal's tracked records with ONLY the remaining unresolved items (removing the WAL file if empty).
+    pub fn replace_all(
+        &self,
+        stopped_processes: Vec<StoppedProcessRecord>,
+        paused_containers: Vec<PausedContainerRecord>,
+        disconnected_networks: Vec<DisconnectedNetworkRecord>,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.owner_pid = std::process::id();
+            guard.owner_start_time = current_process_start_time();
+            guard.stopped_processes = stopped_processes;
+            guard.paused_containers = paused_containers;
+            guard.disconnected_networks = disconnected_networks;
+            self.persist_locked(&guard);
+        }
+    }
+
     pub fn clear_all(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.owner_pid = std::process::id();

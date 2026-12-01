@@ -1,4 +1,6 @@
-use crate::monitor::controls::ControlJournal;
+use crate::monitor::controls::{
+    ControlJournal, DisconnectedNetworkRecord, PausedContainerRecord,
+};
 use crate::monitor::docker_probe::DockerProbe;
 use crate::monitor::net_rates::NetRateCollector;
 use crate::monitor::os_probe::{extract_port_from_addr, OsProbe};
@@ -31,7 +33,7 @@ use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// Strictly loopback-only bind host & port range (127.0.0.1:3425, fallback 3426..=3435 on AddrInUse).
@@ -46,6 +48,16 @@ const ADMIN_MAX_BODY_BYTES: usize = 256 * 1024;
 
 const STREAM_BROADCAST_THROTTLE: Duration = Duration::from_millis(150);
 const PEER_ROUTE_TTL: Duration = Duration::from_secs(300);
+const DOCKER_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const SSE_EVENT_CHANNEL_CAPACITY: usize = 32;
+const PROXY_STREAM_CHANNEL_CAPACITY: usize = 64;
+
+#[derive(Debug, Default)]
+struct PendingDockerRecovery {
+    paused: Vec<PausedContainerRecord>,
+    disconnected: Vec<DisconnectedNetworkRecord>,
+    last_attempt: Option<Instant>,
+}
 
 pub fn gateway_socket_addr() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(GATEWAY_LISTEN_HOST), GATEWAY_LISTEN_PORT)
@@ -208,6 +220,7 @@ pub struct AppState {
     blocked_targets: RwLock<HashSet<String>>,
     burst_tracker: RwLock<BurstTracker>,
     peer_routes: RwLock<HashMap<String, (PeerRouteInfo, Instant)>>,
+    pending_docker_recovery: RwLock<PendingDockerRecovery>,
     listen_addr: RwLock<String>,
     cached_os: RwLock<CachedOsData>,
     snapshot_tx: broadcast::Sender<MonitorSnapshot>,
@@ -273,6 +286,7 @@ impl AppState {
             blocked_targets: RwLock::new(HashSet::new()),
             burst_tracker: RwLock::new(BurstTracker::new()),
             peer_routes: RwLock::new(HashMap::new()),
+            pending_docker_recovery: RwLock::new(PendingDockerRecovery::default()),
             listen_addr: RwLock::new(LISTEN_ADDR.to_string()),
             cached_os: RwLock::new(CachedOsData::default()),
             snapshot_tx,
@@ -557,7 +571,9 @@ impl AppState {
     }
 
     /// Startup crash recovery: restore any stale frozen processes or paused/disconnected containers
-    /// recorded in a previous Lucent instance's WAL journal, then clear the journal.
+    /// recorded in a dead previous Lucent instance's WAL journal.
+    /// ONLY confirmed-resolved records are removed; failed/unavailable Docker records remain persisted
+    /// in the WAL and are queued for automatic retry once Docker becomes available.
     pub fn recover_stale_controls(&self) {
         if let Some(stale) = self.journal.load_stale_for_recovery() {
             tracing::warn!(
@@ -567,27 +583,97 @@ impl AppState {
                 stale.paused_containers.len(),
                 stale.disconnected_networks.len()
             );
-            self.os_probe.recover_from_records(&stale.stopped_processes);
-            self.docker_probe.recover_from_records(
+            let rem_procs = self.os_probe.recover_from_records(&stale.stopped_processes);
+            let (rem_paused, rem_disconn) = self.docker_probe.recover_from_records(
                 &stale.paused_containers,
                 &stale.disconnected_networks,
             );
-            self.journal.clear_all();
+            self.journal
+                .replace_all(rem_procs, rem_paused.clone(), rem_disconn.clone());
+
+            if !rem_paused.is_empty() || !rem_disconn.is_empty() {
+                tracing::warn!(
+                    "Retaining unresolved Docker WAL records for deferred retry ({} paused, {} disconnected)",
+                    rem_paused.len(),
+                    rem_disconn.len()
+                );
+                if let Ok(mut pending) = self.pending_docker_recovery.write() {
+                    pending.paused = rem_paused;
+                    pending.disconnected = rem_disconn;
+                    pending.last_attempt = Some(Instant::now());
+                }
+            }
         }
     }
 
-    /// Restore all host processes and Docker containers controlled by this Lucent instance and clear WAL.
+    /// Retry any deferred Docker WAL recovery items once Docker becomes available.
+    pub fn retry_pending_docker_recovery(&self, force: bool) {
+        let (paused, disconnected) = {
+            let Ok(pending) = self.pending_docker_recovery.read() else {
+                return;
+            };
+            if pending.paused.is_empty() && pending.disconnected.is_empty() {
+                return;
+            }
+            if !force {
+                if let Some(last) = pending.last_attempt {
+                    if last.elapsed() < DOCKER_RECOVERY_RETRY_INTERVAL {
+                        return;
+                    }
+                }
+            }
+            (pending.paused.clone(), pending.disconnected.clone())
+        };
+
+        let (rem_paused, rem_disconn) = self
+            .docker_probe
+            .recover_from_records(&paused, &disconnected);
+
+        let rem_paused_ids: HashSet<&str> = rem_paused
+            .iter()
+            .map(|r| r.container_id.as_str())
+            .collect();
+        let rem_disconn_ids: HashSet<&str> = rem_disconn
+            .iter()
+            .map(|r| r.container_id.as_str())
+            .collect();
+
+        for rec in &paused {
+            if !rem_paused_ids.contains(rec.container_id.as_str()) {
+                self.journal.remove_paused_container(&rec.container_id);
+            }
+        }
+        for rec in &disconnected {
+            if !rem_disconn_ids.contains(rec.container_id.as_str()) {
+                self.journal.remove_disconnected_network(&rec.container_id);
+            }
+        }
+
+        if let Ok(mut pending) = self.pending_docker_recovery.write() {
+            pending.paused = rem_paused;
+            pending.disconnected = rem_disconn;
+            pending.last_attempt = if pending.paused.is_empty() && pending.disconnected.is_empty() {
+                None
+            } else {
+                Some(Instant::now())
+            };
+        }
+    }
+
+    /// Restore all host processes and Docker containers controlled by this Lucent instance.
+    /// Only entries confirmed restored (or already exited/resolved) are removed from the WAL;
+    /// any failed/timed-out entries remain persisted on disk for next-startup recovery.
     pub fn restore_all_controls(&self) {
         self.os_probe.restore_all_stopped_processes();
         self.docker_probe.restore_all_controls();
-        self.journal.clear_all();
+        self.retry_pending_docker_recovery(true);
     }
 
     /// Deadlock-free emergency restore for fatal panic hooks (uses `try_lock` + disk WAL fallback only).
+    /// Intentionally does NOT delete the WAL file on disk so next startup always verifies and finishes recovery.
     pub fn try_restore_all_controls_nonblocking(&self) {
         self.os_probe.try_restore_stopped_processes_nonblocking();
         self.docker_probe.try_restore_controls_nonblocking();
-        self.journal.try_clear_all_nonblocking();
     }
 
     /// Trigger on-demand Docker `/proc/net/tcp` probing for selected (or all AI-related) containers
@@ -804,6 +890,11 @@ impl AppState {
             &peer_routes,
             &extra_self_pids,
         );
+
+        // Retry any deferred Docker WAL recovery items once Docker daemon becomes reachable
+        if collected.docker_available {
+            self.retry_pending_docker_recovery(false);
+        }
 
         // 3. Update 10s rolling TX burst window per AppGroupNode and pick top-TX target on auto-freeze
         let now = Instant::now();
@@ -1259,13 +1350,13 @@ async fn monitor_snapshot(State(state): State<Arc<AppState>>) -> Json<MonitorSna
 async fn monitor_events_sse(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(SSE_EVENT_CHANNEL_CAPACITY);
 
     // Subscribe BEFORE taking initial snapshot so no event is missed between connect and subscribe
     let mut bcast_rx = state.subscribe_snapshots();
     let initial = state.snapshot();
     if let Ok(json) = serde_json::to_string(&initial) {
-        let _ = tx.send(Ok(Event::default().event("snapshot").data(json)));
+        let _ = tx.try_send(Ok(Event::default().event("snapshot").data(json)));
     }
 
     tokio::spawn(async move {
@@ -1273,11 +1364,13 @@ async fn monitor_events_sse(
             match bcast_rx.recv().await {
                 Ok(snap) => {
                     if let Ok(json) = serde_json::to_string(&snap) {
-                        if tx
-                            .send(Ok(Event::default().event("snapshot").data(json)))
-                            .is_err()
-                        {
-                            break;
+                        match tx.try_send(Ok(Event::default().event("snapshot").data(json))) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                // Drop stale snapshot frame for slow SSE consumer to bound memory.
+                                continue;
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                         }
                     }
                 }
@@ -1287,7 +1380,7 @@ async fn monitor_events_sse(
         }
     });
 
-    Sse::new(UnboundedReceiverStream::new(rx)).keep_alive(
+    Sse::new(ReceiverStream::new(rx)).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("keepalive"),
@@ -1789,7 +1882,8 @@ async fn forward_transparent(
         started.elapsed().as_millis() as u64,
     );
 
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(PROXY_STREAM_CHANNEL_CAPACITY);
     let mut byte_stream = upstream_resp.bytes_stream();
     let traffic_state = state.clone();
     let slug_owned = provider_slug.to_string();
@@ -1802,7 +1896,7 @@ async fn forward_transparent(
             match chunk_res {
                 Ok(chunk) => {
                     pending_delta = pending_delta.saturating_add(chunk.len() as u64);
-                    if tx.send(Ok(chunk)).is_err() {
+                    if tx.send(Ok(chunk)).await.is_err() {
                         break;
                     }
                     if pending_delta > 0 && last_broadcast.elapsed() >= STREAM_BROADCAST_THROTTLE {
@@ -1819,7 +1913,7 @@ async fn forward_transparent(
                     }
                 }
                 Err(err) => {
-                    let _ = tx.send(Err(std::io::Error::other(err.to_string())));
+                    let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
                     break;
                 }
             }
@@ -1837,7 +1931,7 @@ async fn forward_transparent(
     });
 
     resp_builder
-        .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+        .body(Body::from_stream(ReceiverStream::new(rx)))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 

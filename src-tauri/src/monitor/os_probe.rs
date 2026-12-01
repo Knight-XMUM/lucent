@@ -1130,7 +1130,9 @@ impl OsProbe {
             HashMap::new()
         };
 
+        let mut failed_records: Vec<StoppedProcessRecord> = Vec::new();
         for rec in records {
+            let mut resolved = true;
             if rec.pid > 1 && rec.pid != self_pid {
                 let live_st = live_start_times.get(&rec.pid).copied();
                 if live_st == Some(rec.start_time) {
@@ -1146,12 +1148,21 @@ impl OsProbe {
                             );
                         } else {
                             let err = std::io::Error::last_os_error();
-                            tracing::warn!(
-                                "Failed to restore stopped PID {} ('{}'): {}",
-                                rec.pid,
-                                rec.name,
-                                err
-                            );
+                            if err.raw_os_error() == Some(libc::ESRCH) {
+                                tracing::info!(
+                                    "PID {} ('{}') already exited before shutdown SIGCONT",
+                                    rec.pid,
+                                    rec.name
+                                );
+                            } else {
+                                resolved = false;
+                                tracing::warn!(
+                                    "Failed to restore stopped PID {} ('{}'); retaining WAL record: {}",
+                                    rec.pid,
+                                    rec.name,
+                                    err
+                                );
+                            }
                         }
                     }
                 } else {
@@ -1165,8 +1176,20 @@ impl OsProbe {
                 }
             }
 
-            if let Some(ref journal) = self.journal {
-                journal.remove_stopped_process(rec.pid);
+            if resolved {
+                if let Some(ref journal) = self.journal {
+                    journal.remove_stopped_process(rec.pid);
+                }
+            } else {
+                failed_records.push(rec);
+            }
+        }
+
+        if !failed_records.is_empty() {
+            if let Ok(mut guard) = self.stopped_pids.write() {
+                for rec in failed_records {
+                    guard.insert(rec.pid, rec);
+                }
             }
         }
     }
@@ -1218,9 +1241,10 @@ impl OsProbe {
 
     /// Crash-recovery on startup: resume persisted stopped processes ONLY if the live PID still exists
     /// with an exact `start_time` match (and passes same-UID & non-system checks).
-    pub fn recover_from_records(&self, records: &[StoppedProcessRecord]) {
+    /// Returns any unresolved records whose recovery failed so callers can keep them persisted in the WAL.
+    pub fn recover_from_records(&self, records: &[StoppedProcessRecord]) -> Vec<StoppedProcessRecord> {
         if records.is_empty() {
-            return;
+            return Vec::new();
         }
 
         let self_pid = std::process::id();
@@ -1253,12 +1277,13 @@ impl OsProbe {
                 })
                 .collect()
         } else {
-            return;
+            return records.to_vec();
         };
 
         #[cfg(unix)]
         let my_euid = unsafe { libc::geteuid() };
 
+        let mut remaining = Vec::new();
         for rec in records {
             if rec.pid <= 1 || rec.pid == self_pid {
                 tracing::warn!(
@@ -1316,15 +1341,25 @@ impl OsProbe {
                     );
                 } else {
                     let err = std::io::Error::last_os_error();
-                    tracing::warn!(
-                        "Failed WAL recovery SIGCONT for PID {} ('{}'): {}",
-                        rec.pid,
-                        rec.name,
-                        err
-                    );
+                    if err.raw_os_error() == Some(libc::ESRCH) {
+                        tracing::info!(
+                            "WAL recovery PID {} ('{}') exited before SIGCONT",
+                            rec.pid,
+                            rec.name
+                        );
+                    } else {
+                        tracing::warn!(
+                            "Failed WAL recovery SIGCONT for PID {} ('{}'); retaining WAL record: {}",
+                            rec.pid,
+                            rec.name,
+                            err
+                        );
+                        remaining.push(rec.clone());
+                    }
                 }
             }
         }
+        remaining
     }
 
     fn read_os_processes(

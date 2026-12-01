@@ -1967,3 +1967,102 @@ async fn test_proxy_routes_validate_host_header_against_dns_rebinding() {
         );
     }
 }
+
+#[test]
+fn test_emergency_panic_restore_preserves_wal_and_parser_fuzz_zero_panics() {
+    use lucent_lib::monitor::controls::{
+        ControlJournal, DisconnectedNetworkRecord, PausedContainerRecord, PersistedControls,
+    };
+    use lucent_lib::monitor::os_probe::parse_lsof_tcp_with_listeners;
+    use lucent_lib::monitor::providers::is_self_loop_url;
+    use lucent_lib::monitor::{inspect_payload_all, inspect_top_level_json};
+
+    // 1. Emergency panic restore must NOT delete the WAL file on disk
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "lucent-emergency-wal-keep-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let wal_path = tmp_dir.join("active_controls.json");
+    let wal_state = PersistedControls {
+        owner_pid: 999_999_998,
+        owner_start_time: 1,
+        stopped_processes: Vec::new(),
+        paused_containers: vec![PausedContainerRecord {
+            container_id: "a1b2c3d4e5f6".to_string(),
+            auto_frozen: false,
+            paused_at_ms: 100,
+        }],
+        disconnected_networks: vec![DisconnectedNetworkRecord {
+            container_id: "112233445566".to_string(),
+            network_name: "llm-net".to_string(),
+            disconnected_at_ms: 101,
+        }],
+    };
+    std::fs::write(&wal_path, serde_json::to_vec_pretty(&wal_state).unwrap()).unwrap();
+    let state = AppState::for_test_with_journal(ControlJournal::with_path(Some(wal_path.clone())));
+    state.try_restore_all_controls_nonblocking();
+    assert!(
+        wal_path.is_file(),
+        "try_restore_all_controls_nonblocking must keep WAL file intact for next startup"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 2. Deterministic adversarial / fuzz corpus against ALL external parsers (zero panics under panic=abort!)
+    let adversarial_strings: Vec<String> = vec![
+        "".to_string(),
+        "\0\x01\x02\u{00ff}".to_string(),
+        "🦀🦀🦀🦀🦀🦀🦀🦀:01BB".to_string(), // Exactly 32 UTF-8 bytes before ':' -> used to panic on non-char slice!
+        "0: 🦀🦀🦀🦀🦀🦀🦀🦀:01BB 🦀🦀🦀🦀🦀🦀🦀🦀:01BB 01".to_string(),
+        "0: 020012AC:C350 030012AC:1389 01\n1: 中文中:1234 中文中文中文中文中:FFFF 01".to_string(),
+        "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nfoo bar baz TCP 127.0.0.1:80->[::1]:443 (ESTABLISHED)".to_string(),
+        "   IPv4   TCP   ->   (LISTEN)   ".to_string(),
+        "a b c IPv4 d e TCP".to_string(),
+        "TCP\t\t->->->\t()".to_string(),
+        "process.with.dots.notapid,abc,def,".to_string(),
+        "🦀.1234,99999999999999999999999999999,0,".to_string(),
+        ",,,,".to_string(),
+        "{".repeat(512),
+        "[".repeat(512),
+        format!("{{\"model\": {}, \"dsh_session_log\": [1,2,3]}}", "[".repeat(200) + &"]".repeat(200)),
+        "{\"model\": 12345, \"nested\": {\"session_log\": \"ignored\"}}".to_string(),
+        "http://[::1]:3425/p/test".to_string(),
+        "http://🦀:9999999/".to_string(),
+        "://broken".to_string(),
+    ];
+
+    for sample in &adversarial_strings {
+        let _ = parse_lsof_tcp_with_listeners(sample, 1);
+        let _ = parse_nettop_csv_line(sample);
+        let _ = parse_proc_net_tcp(sample);
+        let _ = inspect_top_level_json(sample.as_bytes());
+        let _ = inspect_payload_all(sample.as_bytes());
+        let _ = is_self_loop_url(sample, "127.0.0.1:3425");
+    }
+
+    // 3. Pseudo-random LCG fuzz loop (1,000 iterations of malformed byte/UTF-8 payloads)
+    let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+    let mut next_u8 = || -> u8 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 56) as u8
+    };
+    let alphabet = b"0123456789abcdefABCDEF:.,->()[]{}\"\n\t TCP IPv4 IPv6 LISTEN ESTABLISHED";
+    for i in 0..1000usize {
+        let len = (next_u8() as usize) % 160 + 1;
+        let mut raw_bytes = Vec::with_capacity(len);
+        for _ in 0..len {
+            if i % 3 == 0 {
+                raw_bytes.push(next_u8());
+            } else {
+                raw_bytes.push(alphabet[(next_u8() as usize) % alphabet.len()]);
+            }
+        }
+        let lossy = String::from_utf8_lossy(&raw_bytes);
+        let _ = parse_lsof_tcp_with_listeners(&lossy, 42);
+        let _ = parse_nettop_csv_line(&lossy);
+        let _ = parse_proc_net_tcp(&lossy);
+        let _ = inspect_top_level_json(&raw_bytes);
+        let _ = inspect_payload_all(&raw_bytes);
+        let _ = is_self_loop_url(&lossy, "127.0.0.1:3425");
+    }
+}

@@ -5,7 +5,7 @@ use crate::gateway::{start_gateway_server, AppState};
 use crate::monitor::controls::SingleInstanceLock;
 use crate::monitor::{ChainHopAction, MonitorSnapshot, UpsertProviderInput};
 use std::sync::Arc;
-use tauri::{Emitter, RunEvent, State};
+use tauri::{Emitter, Manager, RunEvent, State};
 use tokio::sync::broadcast;
 
 #[tauri::command]
@@ -120,24 +120,11 @@ pub fn run() {
         .with_env_filter("lucent=info,info")
         .try_init();
 
-    // Enforce single running instance before touching `~/.lucent/active_controls.json` so a second instance
-    // (e.g. installed app + `npm run tauri dev`) cannot undo the first instance's active freezes.
-    let instance_lock = match SingleInstanceLock::acquire_default() {
-        Ok(lock) => lock,
-        Err(err) => {
-            tracing::error!("{}", err);
-            eprintln!("Lucent: {}", err);
-            return;
-        }
-    };
-
     let app_state = Arc::new(AppState::new());
 
-    // Recover any stale frozen processes or paused/disconnected Docker containers left by a dead prior instance
-    app_state.recover_stale_controls();
-
     // Install panic hook:
-    // - In release builds (`panic = "abort"`), every panic is fatal -> perform lock-free/try_lock emergency restore.
+    // - In release builds (`panic = "abort"`), every panic is fatal -> perform lock-free/try_lock emergency restore
+    //   without deleting the WAL file so next startup still verifies & finishes recovery.
     // - In debug/unwind builds, Tokio catches background task panics while the app keeps running -> only restore on
     //   fatal main-thread panics so caught background panics never silently unfreeze active controls.
     let panic_state = app_state.clone();
@@ -159,9 +146,36 @@ pub fn run() {
     let setup_state = app_state.clone();
     let exit_state = app_state.clone();
 
-    let app = tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+
+    // Register official single-instance plugin FIRST on desktop so a second launch (e.g. Finder double-click)
+    // brings the existing window to the foreground instead of silently exiting.
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }));
+    }
+
+    let app = builder
         .manage(app_state)
         .setup(move |app| {
+            // Defense-in-depth OS file lock (~/.lucent/lucent.lock) acquired ONLY in the winning primary instance
+            // before touching ~/.lucent/active_controls.json.
+            let instance_lock = SingleInstanceLock::acquire_default().map_err(|err| {
+                tracing::error!("{}", err);
+                eprintln!("Lucent: {}", err);
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, err)
+            })?;
+            app.manage(instance_lock);
+
+            // Recover any stale frozen processes or paused/disconnected Docker containers left by a dead prior instance
+            setup_state.recover_stale_controls();
+
             let bg_state = setup_state.clone();
             let gateway_state = setup_state.clone();
             let signal_state = setup_state.clone();
@@ -218,7 +232,6 @@ pub fn run() {
         .expect("error while building Lucent Tauri application");
 
     app.run(move |_app_handle, event| {
-        let _keep_lock_alive = &instance_lock;
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
             exit_state.shutdown();
         }

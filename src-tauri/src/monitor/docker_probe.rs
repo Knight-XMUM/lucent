@@ -639,6 +639,8 @@ impl DockerProbe {
     }
 
     /// Restore all containers paused or disconnected by this Lucent instance (e.g. on graceful shutdown).
+    /// Removes a record from the WAL journal ONLY when restoration succeeds or is confirmed already resolved;
+    /// failed/timed-out restorations remain persisted on disk so the next startup can recover them.
     pub fn restore_all_controls(&self) {
         let paused_ids: Vec<String> = self
             .paused_containers
@@ -657,22 +659,26 @@ impl DockerProbe {
 
         let Some(ref bin) = self.docker_bin else {
             tracing::warn!(
-                "Cannot restore {} paused containers and {} disconnected networks: Docker binary not found",
+                "Cannot restore {} paused containers and {} disconnected networks: Docker binary not found; preserving WAL records",
                 paused_ids.len(),
                 disconnected.len()
             );
-            if let Some(ref journal) = self.journal {
-                for cid in &paused_ids {
-                    journal.remove_paused_container(cid);
+            if let Ok(mut guard) = self.paused_containers.write() {
+                for cid in paused_ids {
+                    guard.insert(cid);
                 }
-                for (cid, _) in &disconnected {
-                    journal.remove_disconnected_network(cid);
+            }
+            if let Ok(mut guard) = self.disconnected_networks.write() {
+                for (cid, net) in disconnected {
+                    guard.insert(cid, net);
                 }
             }
             return;
         };
 
+        let mut failed_paused: Vec<String> = Vec::new();
         for cid in paused_ids {
+            let mut resolved = false;
             match validate_container_id(&cid) {
                 Ok(clean_id) => {
                     match run_command_with_timeout(
@@ -681,19 +687,29 @@ impl DockerProbe {
                         DOCKER_CONTROL_TIMEOUT,
                     ) {
                         Ok(out) if out.status.success() => {
+                            resolved = true;
                             tracing::info!("Restored paused Docker container {}", clean_id);
                         }
                         Ok(out) => {
                             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                            tracing::warn!(
-                                "Failed to unpause Docker container {} during restore: {}",
-                                clean_id,
-                                stderr
-                            );
+                            if is_docker_unpause_already_resolved(&stderr) {
+                                resolved = true;
+                                tracing::info!(
+                                    "Docker container {} already unpaused or removed ({})",
+                                    clean_id,
+                                    stderr
+                                );
+                            } else {
+                                tracing::warn!(
+                                    "Failed to unpause Docker container {} during restore (retaining WAL): {}",
+                                    clean_id,
+                                    stderr
+                                );
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(
-                                "Timed out/failed unpausing Docker container {} during restore: {}",
+                                "Timed out/failed unpausing Docker container {} during restore (retaining WAL): {}",
                                 clean_id,
                                 err
                             );
@@ -701,15 +717,22 @@ impl DockerProbe {
                     }
                 }
                 Err(err) => {
+                    resolved = true;
                     tracing::warn!("Skipping invalid paused container ID '{}': {}", cid, err);
                 }
             }
-            if let Some(ref journal) = self.journal {
-                journal.remove_paused_container(&cid);
+            if resolved {
+                if let Some(ref journal) = self.journal {
+                    journal.remove_paused_container(&cid);
+                }
+            } else {
+                failed_paused.push(cid);
             }
         }
 
+        let mut failed_disconnected: Vec<(String, String)> = Vec::new();
         for (cid, net_name) in disconnected {
+            let mut resolved = false;
             match (validate_container_id(&cid), validate_network_name(&net_name)) {
                 (Ok(clean_id), Ok(clean_net)) => {
                     match run_command_with_timeout(
@@ -718,6 +741,7 @@ impl DockerProbe {
                         DOCKER_CONTROL_TIMEOUT,
                     ) {
                         Ok(out) if out.status.success() => {
+                            resolved = true;
                             tracing::info!(
                                 "Reconnected Docker container {} to network {}",
                                 clean_id,
@@ -726,16 +750,26 @@ impl DockerProbe {
                         }
                         Ok(out) => {
                             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                            tracing::warn!(
-                                "Failed to reconnect Docker container {} to {} during restore: {}",
-                                clean_id,
-                                clean_net,
-                                stderr
-                            );
+                            if is_docker_connect_already_resolved(&stderr) {
+                                resolved = true;
+                                tracing::info!(
+                                    "Docker container {} already connected to {} or removed ({})",
+                                    clean_id,
+                                    clean_net,
+                                    stderr
+                                );
+                            } else {
+                                tracing::warn!(
+                                    "Failed to reconnect Docker container {} to {} during restore (retaining WAL): {}",
+                                    clean_id,
+                                    clean_net,
+                                    stderr
+                                );
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(
-                                "Timed out/failed reconnecting Docker container {} to {} during restore: {}",
+                                "Timed out/failed reconnecting Docker container {} to {} during restore (retaining WAL): {}",
                                 clean_id,
                                 clean_net,
                                 err
@@ -744,6 +778,7 @@ impl DockerProbe {
                     }
                 }
                 (id_res, net_res) => {
+                    resolved = true;
                     tracing::warn!(
                         "Skipping invalid disconnected network record during restore ({:?}, {:?})",
                         id_res,
@@ -751,8 +786,27 @@ impl DockerProbe {
                     );
                 }
             }
-            if let Some(ref journal) = self.journal {
-                journal.remove_disconnected_network(&cid);
+            if resolved {
+                if let Some(ref journal) = self.journal {
+                    journal.remove_disconnected_network(&cid);
+                }
+            } else {
+                failed_disconnected.push((cid, net_name));
+            }
+        }
+
+        if !failed_paused.is_empty() {
+            if let Ok(mut guard) = self.paused_containers.write() {
+                for cid in failed_paused {
+                    guard.insert(cid);
+                }
+            }
+        }
+        if !failed_disconnected.is_empty() {
+            if let Ok(mut guard) = self.disconnected_networks.write() {
+                for (cid, net) in failed_disconnected {
+                    guard.insert(cid, net);
+                }
             }
         }
 
@@ -760,33 +814,48 @@ impl DockerProbe {
     }
 
     /// Deadlock-free emergency restore for fatal panic hooks.
-    /// Uses `try_write()` with disk WAL fallback and a bounded 2s timeout per command.
+    /// Independently falls back to the disk WAL for whichever in-memory lock is contended (`WouldBlock`),
+    /// uses a bounded 2s timeout per command, and intentionally leaves the WAL file intact for next-startup verification.
     pub fn try_restore_controls_nonblocking(&self) {
-        let mut paused_ids: Vec<String> = match self.paused_containers.try_write() {
+        let mut disk_cache: Option<Option<crate::monitor::controls::PersistedControls>> = None;
+
+        let paused_ids: Vec<String> = match self.paused_containers.try_write() {
             Ok(mut g) => g.drain().collect(),
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().drain().collect(),
-            Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
-        };
-        let mut disconnected: Vec<(String, String)> = match self.disconnected_networks.try_write() {
-            Ok(mut g) => g.drain().collect(),
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().drain().collect(),
-            Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+            Err(std::sync::TryLockError::WouldBlock) => disk_cache
+                .get_or_insert_with(|| {
+                    self.journal
+                        .as_ref()
+                        .and_then(|j| j.read_disk_for_emergency())
+                })
+                .as_ref()
+                .map(|disk| {
+                    disk.paused_containers
+                        .iter()
+                        .map(|r| r.container_id.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
         };
 
-        if paused_ids.is_empty() && disconnected.is_empty() {
-            if let Some(disk) = self.journal.as_ref().and_then(|j| j.read_disk_for_emergency()) {
-                paused_ids = disk
-                    .paused_containers
-                    .into_iter()
-                    .map(|r| r.container_id)
-                    .collect();
-                disconnected = disk
-                    .disconnected_networks
-                    .into_iter()
-                    .map(|r| (r.container_id, r.network_name))
-                    .collect();
-            }
-        }
+        let disconnected: Vec<(String, String)> = match self.disconnected_networks.try_write() {
+            Ok(mut g) => g.drain().collect(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().drain().collect(),
+            Err(std::sync::TryLockError::WouldBlock) => disk_cache
+                .get_or_insert_with(|| {
+                    self.journal
+                        .as_ref()
+                        .and_then(|j| j.read_disk_for_emergency())
+                })
+                .as_ref()
+                .map(|disk| {
+                    disk.disconnected_networks
+                        .iter()
+                        .map(|r| (r.container_id.clone(), r.network_name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
 
         if paused_ids.is_empty() && disconnected.is_empty() {
             return;
@@ -819,25 +888,28 @@ impl DockerProbe {
         }
     }
 
-    /// Startup crash recovery: unpause and reconnect containers recorded in a stale `ControlJournal` WAL.
+    /// Startup/deferred crash recovery: unpause and reconnect containers recorded in a stale `ControlJournal` WAL.
+    /// Returns `(remaining_paused, remaining_disconnected)` containing ONLY records that failed (e.g. Docker daemon
+    /// not yet running or command timed out) so callers preserve them in the WAL and retry when Docker becomes available.
     pub fn recover_from_records(
         &self,
         paused: &[PausedContainerRecord],
         disconnected: &[DisconnectedNetworkRecord],
-    ) {
+    ) -> (Vec<PausedContainerRecord>, Vec<DisconnectedNetworkRecord>) {
         if paused.is_empty() && disconnected.is_empty() {
-            return;
+            return (Vec::new(), Vec::new());
         }
 
         let Some(ref bin) = self.docker_bin else {
             tracing::warn!(
-                "Skipping Docker WAL recovery ({} paused, {} disconnected): Docker binary not found",
+                "Deferring Docker WAL recovery ({} paused, {} disconnected): Docker binary not found",
                 paused.len(),
                 disconnected.len()
             );
-            return;
+            return (paused.to_vec(), disconnected.to_vec());
         };
 
+        let mut remaining_paused = Vec::new();
         for rec in paused {
             match validate_container_id(&rec.container_id) {
                 Ok(clean_id) => {
@@ -855,18 +927,28 @@ impl DockerProbe {
                         }
                         Ok(out) => {
                             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                            tracing::warn!(
-                                "Docker WAL recovery unpause failed for {}: {}",
-                                clean_id,
-                                stderr
-                            );
+                            if is_docker_unpause_already_resolved(&stderr) {
+                                tracing::info!(
+                                    "Stale paused container {} already unpaused or removed ({})",
+                                    clean_id,
+                                    stderr
+                                );
+                            } else {
+                                tracing::warn!(
+                                    "Docker WAL recovery unpause failed for {} (retaining for retry): {}",
+                                    clean_id,
+                                    stderr
+                                );
+                                remaining_paused.push(rec.clone());
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(
-                                "Docker WAL recovery unpause timed out/failed for {}: {}",
+                                "Docker WAL recovery unpause timed out/failed for {} (retaining for retry): {}",
                                 clean_id,
                                 err
                             );
+                            remaining_paused.push(rec.clone());
                         }
                     }
                 }
@@ -880,6 +962,7 @@ impl DockerProbe {
             }
         }
 
+        let mut remaining_disconnected = Vec::new();
         for rec in disconnected {
             match (
                 validate_container_id(&rec.container_id),
@@ -900,20 +983,31 @@ impl DockerProbe {
                         }
                         Ok(out) => {
                             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                            tracing::warn!(
-                                "Docker WAL recovery network connect failed for {} on {}: {}",
-                                clean_id,
-                                clean_net,
-                                stderr
-                            );
+                            if is_docker_connect_already_resolved(&stderr) {
+                                tracing::info!(
+                                    "Stale disconnected container {} already connected to {} or removed ({})",
+                                    clean_id,
+                                    clean_net,
+                                    stderr
+                                );
+                            } else {
+                                tracing::warn!(
+                                    "Docker WAL recovery network connect failed for {} on {} (retaining for retry): {}",
+                                    clean_id,
+                                    clean_net,
+                                    stderr
+                                );
+                                remaining_disconnected.push(rec.clone());
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(
-                                "Docker WAL recovery network connect timed out/failed for {} on {}: {}",
+                                "Docker WAL recovery network connect timed out/failed for {} on {} (retaining for retry): {}",
                                 clean_id,
                                 clean_net,
                                 err
                             );
+                            remaining_disconnected.push(rec.clone());
                         }
                     }
                 }
@@ -928,6 +1022,7 @@ impl DockerProbe {
         }
 
         self.invalidate_cache();
+        (remaining_paused, remaining_disconnected)
     }
 
     /// Background refresh: ONLY runs `docker ps -q --no-trunc` (2s timeout) + batched `docker inspect` (3s timeout).
@@ -1237,11 +1332,26 @@ pub fn parse_proc_net_tcp(content: &str) -> Vec<ContainerTcpConn> {
     conns
 }
 
+fn is_docker_unpause_already_resolved(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such container")
+        || lower.contains("is not paused")
+        || lower.contains("is not running")
+}
+
+fn is_docker_connect_already_resolved(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such container")
+        || lower.contains("no such network")
+        || lower.contains("already exists in network")
+        || lower.contains("already attached")
+}
+
 fn parse_hex_ip_port(hex_pair: &str) -> Option<(String, u16)> {
     let (ip_hex, port_hex) = hex_pair.split_once(':')?;
     let port = u16::from_str_radix(port_hex, 16).ok()?;
 
-    if ip_hex.len() == 8 {
+    if ip_hex.len() == 8 && ip_hex.is_ascii() {
         // IPv4 little-endian 32-bit hex (e.g. 030012AC -> 172.18.0.3)
         let raw = u32::from_str_radix(ip_hex, 16).ok()?;
         let bytes = raw.to_le_bytes();
@@ -1249,8 +1359,8 @@ fn parse_hex_ip_port(hex_pair: &str) -> Option<(String, u16)> {
         return Some((ip.to_string(), port));
     }
 
-    if ip_hex.len() == 32 {
-        // IPv6: four 32-bit little-endian words
+    if ip_hex.len() == 32 && ip_hex.is_ascii() {
+        // IPv6: four 32-bit little-endian words (strictly ASCII-checked to prevent UTF-8 slice panics)
         let mut bytes = [0u8; 16];
         for i in 0..4 {
             let word = u32::from_str_radix(&ip_hex[i * 8..(i + 1) * 8], 16).ok()?;
@@ -1794,6 +1904,109 @@ esac
         assert!(!fail_snap2.available);
         let calls_after_backoff = fs::read_to_string(&log_file).unwrap().lines().count();
         assert_eq!(calls_after_fail, calls_after_backoff);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_failed_restore_and_recovery_preserve_wal_and_nonblocking_checks_locks_independently() {
+        let dir = unique_temp_dir("wal-preserve-nonblock");
+        let log_file = dir.join("docker.log");
+        let mode_file = dir.join("mode.txt");
+        let wal_path = dir.join("active_controls.json");
+        fs::write(&mode_file, "fail_daemon").unwrap();
+
+        let cid_paused = "a1b2c3d4e5f6";
+        let cid_disconn = "112233445566";
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{log}"
+MODE=$(cat "{mode}")
+if [ "$MODE" = "fail_daemon" ]; then
+  echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock" >&2
+  exit 1
+fi
+exit 0
+"#,
+            log = log_file.display(),
+            mode = mode_file.display(),
+        );
+        let bin = write_mock_docker_script(&dir, &script);
+        let journal = Arc::new(ControlJournal::with_path(Some(wal_path.clone())));
+
+        // 1. No Docker binary -> recover_from_records MUST return all records intact
+        let probe_no_bin = DockerProbe::with_binary_and_journal(None, Some(journal.clone()));
+        let paused_in = vec![PausedContainerRecord {
+            container_id: cid_paused.to_string(),
+            auto_frozen: false,
+            paused_at_ms: 1,
+        }];
+        let disconn_in = vec![DisconnectedNetworkRecord {
+            container_id: cid_disconn.to_string(),
+            network_name: "llm-net".to_string(),
+            disconnected_at_ms: 2,
+        }];
+        let (rem_p, rem_d) = probe_no_bin.recover_from_records(&paused_in, &disconn_in);
+        assert_eq!(rem_p.len(), 1);
+        assert_eq!(rem_d.len(), 1);
+
+        // 2. Daemon unreachable -> recover_from_records retains both records; once daemon comes up, both resolve
+        let probe = DockerProbe::with_binary_and_journal(Some(bin), Some(journal.clone()));
+        let (rem_p2, rem_d2) = probe.recover_from_records(&paused_in, &disconn_in);
+        assert_eq!(rem_p2.len(), 1, "failed unpause must stay in remaining list");
+        assert_eq!(rem_d2.len(), 1, "failed network connect must stay in remaining list");
+
+        // 3. Failed restore_all_controls during shutdown MUST NOT delete WAL records
+        journal.record_paused_container(paused_in[0].clone());
+        journal.record_disconnected_network(disconn_in[0].clone());
+        probe
+            .paused_containers
+            .write()
+            .unwrap()
+            .insert(cid_paused.to_string());
+        probe
+            .disconnected_networks
+            .write()
+            .unwrap()
+            .insert(cid_disconn.to_string(), "llm-net".to_string());
+        probe.restore_all_controls();
+        let after_failed_restore = journal.snapshot_controls();
+        assert_eq!(
+            after_failed_restore.paused_containers.len(),
+            1,
+            "failed shutdown unpause must retain WAL record"
+        );
+        assert_eq!(
+            after_failed_restore.disconnected_networks.len(),
+            1,
+            "failed shutdown network connect must retain WAL record"
+        );
+        assert!(wal_path.is_file());
+
+        // 4. Independent lock fallback in try_restore_controls_nonblocking:
+        // Hold `paused_containers.write()` while `disconnected_networks` is non-empty -> BOTH must still be restored!
+        fs::write(&mode_file, "ok").unwrap();
+        let _ = fs::write(&log_file, "");
+        {
+            let _contended_paused = probe.paused_containers.write().unwrap();
+            probe.try_restore_controls_nonblocking();
+        }
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(
+            logged.contains(&format!("unpause {}", cid_paused)),
+            "contended paused_containers lock must independently fall back to disk WAL; log:\n{}",
+            logged
+        );
+        assert!(
+            logged.contains(&format!("network connect llm-net {}", cid_disconn)),
+            "disconnected_networks must also be restored; log:\n{}",
+            logged
+        );
+        assert!(
+            wal_path.is_file(),
+            "emergency non-blocking restore must NOT delete the WAL file"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
