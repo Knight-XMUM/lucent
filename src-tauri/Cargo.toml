@@ -1,6 +1,6 @@
 [package]
 name = "lucent"
-version = "0.5.0"
+version = "0.5.1"
 description = "Lucent — local-first real-time network, multi-hop and Docker pipeline monitor for AI apps"
 authors = ["Knight"]
 edition = "2021"
@@ -30,6 +30,9 @@ sysinfo = "0.31"
 dirs = "5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+getrandom = "0.2"
+subtle = "2"
+url = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

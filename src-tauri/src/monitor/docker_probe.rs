@@ -1,9 +1,14 @@
+use crate::monitor::cmd_timeout::run_command_with_timeout;
+use crate::monitor::controls::{
+    ControlJournal, DisconnectedNetworkRecord, PausedContainerRecord,
+};
+use crate::monitor::now_ms;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::RwLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const AI_CONTAINER_KEYWORDS: &[&str] = &[
@@ -28,7 +33,14 @@ const AI_CONTAINER_KEYWORDS: &[&str] = &[
 
 const COMPANION_INFRA_KEYWORDS: &[&str] = &["redis", "postgres", "postgresql", "weaviate"];
 
-const DOCKER_CACHE_TTL: Duration = Duration::from_secs(3);
+const DOCKER_CACHE_TTL: Duration = Duration::from_secs(10);
+const DOCKER_ERROR_BACKOFF: Duration = Duration::from_secs(15);
+const DOCKER_TCP_CACHE_TTL: Duration = Duration::from_secs(60);
+
+const DOCKER_PS_TIMEOUT: Duration = Duration::from_secs(2);
+const DOCKER_INSPECT_TIMEOUT: Duration = Duration::from_secs(3);
+const DOCKER_EXEC_TIMEOUT: Duration = Duration::from_secs(2);
+const DOCKER_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerTcpConn {
@@ -70,16 +82,97 @@ pub struct DockerSnapshot {
 
 struct DockerCache {
     last_refresh: Option<Instant>,
+    backoff_until: Option<Instant>,
     snapshot: DockerSnapshot,
 }
 
-/// Cross-platform Docker / OrbStack container & `/proc/net/tcp` probe.
-/// Silently returns `available: false` in milliseconds when Docker is not installed or stopped.
+/// Validate and normalize a Docker container ID (stripping an optional `"docker:"` prefix).
+/// Rejects empty strings, leading `-`, non-hex characters, or lengths outside `12..=64`.
+pub fn validate_container_id(container_id: &str) -> Result<String, String> {
+    let clean = container_id
+        .strip_prefix("docker:")
+        .unwrap_or(container_id)
+        .trim();
+    if clean.is_empty() {
+        return Err("Invalid container ID: empty".to_string());
+    }
+    if clean.starts_with('-') {
+        return Err(format!(
+            "Invalid container ID '{}': must not start with '-'",
+            clean
+        ));
+    }
+    if clean.len() < 12 || clean.len() > 64 {
+        return Err(format!(
+            "Invalid container ID '{}': length must be between 12 and 64 hex characters",
+            clean
+        ));
+    }
+    if !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Invalid container ID '{}': must contain only ASCII hex digits",
+            clean
+        ));
+    }
+    Ok(clean.to_ascii_lowercase())
+}
+
+/// Validate a Docker network name: must be non-empty, must not start with `-`,
+/// and must only contain standard Docker identifier characters (`[A-Za-z0-9_.-]`).
+pub fn validate_network_name(network_name: &str) -> Result<String, String> {
+    let clean = network_name.trim();
+    if clean.is_empty() {
+        return Err("Invalid Docker network name: empty".to_string());
+    }
+    if clean.starts_with('-') {
+        return Err(format!(
+            "Invalid Docker network name '{}': must not start with '-'",
+            clean
+        ));
+    }
+    if !clean
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err(format!(
+            "Invalid Docker network name '{}': contains invalid characters",
+            clean
+        ));
+    }
+    Ok(clean.to_string())
+}
+
+fn container_matches_id(container: &ContainerInfo, clean_lower_id: &str) -> bool {
+    container.short_id.eq_ignore_ascii_case(clean_lower_id)
+        || container.id.eq_ignore_ascii_case(clean_lower_id)
+        || container.id.to_ascii_lowercase().starts_with(clean_lower_id)
+}
+
+fn is_exec_unsupported(exit_code: Option<i32>, stderr: &str) -> bool {
+    if matches!(exit_code, Some(126) | Some(127)) {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("no such file")
+        || lower.contains("executable file not found")
+}
+
+/// Cross-platform Docker / OrbStack container & on-demand `/proc/net/tcp` probe.
+/// Enforces hard timeouts on every CLI invocation, backs off on daemon stalls,
+/// and journals pause/disconnect controls for crash recovery.
 pub struct DockerProbe {
     docker_bin: Option<PathBuf>,
     cache: RwLock<DockerCache>,
-    /// container_id -> original network name saved before disconnect so reconnect restores it cleanly
+    journal: Option<Arc<ControlJournal>>,
+    /// Containers paused via Lucent (canonical 12-char lowercase short_id)
+    paused_containers: RwLock<HashSet<String>>,
+    /// container short_id -> original network name saved before disconnect so reconnect restores it cleanly
     disconnected_networks: RwLock<HashMap<String, String>>,
+    /// On-demand `/proc/net/tcp` cache: container short_id -> (connections, fetched_at)
+    tcp_cache: RwLock<HashMap<String, (Vec<ContainerTcpConn>, Instant)>>,
+    /// Negative cache for distroless/scratch containers where `docker exec ... sh` is unsupported
+    exec_unsupported: RwLock<HashSet<String>>,
 }
 
 impl Default for DockerProbe {
@@ -90,14 +183,37 @@ impl Default for DockerProbe {
 
 impl DockerProbe {
     pub fn new() -> Self {
+        Self::with_journal(None)
+    }
+
+    pub fn with_journal(journal: Option<Arc<ControlJournal>>) -> Self {
+        Self::with_binary_and_journal(find_docker_binary(), journal)
+    }
+
+    fn with_binary_and_journal(
+        docker_bin: Option<PathBuf>,
+        journal: Option<Arc<ControlJournal>>,
+    ) -> Self {
         Self {
-            docker_bin: find_docker_binary(),
+            docker_bin,
             cache: RwLock::new(DockerCache {
                 last_refresh: None,
+                backoff_until: None,
                 snapshot: DockerSnapshot::default(),
             }),
+            journal,
+            paused_containers: RwLock::new(HashSet::new()),
             disconnected_networks: RwLock::new(HashMap::new()),
+            tcp_cache: RwLock::new(HashMap::new()),
+            exec_unsupported: RwLock::new(HashSet::new()),
         }
+    }
+
+    pub fn paused_set(&self) -> HashSet<String> {
+        self.paused_containers
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn disconnected_set(&self) -> HashSet<String> {
@@ -107,23 +223,35 @@ impl DockerProbe {
             .unwrap_or_default()
     }
 
-    /// Return cached Docker snapshot (refreshing at most every 3 seconds).
+    /// Return cached Docker snapshot (refreshing at most every 10 seconds, or backing off 15 seconds on error/timeout).
     pub fn collect(&self, host_referenced_ports: &HashSet<u16>) -> DockerSnapshot {
         let Some(ref bin) = self.docker_bin else {
             return DockerSnapshot::default();
         };
 
+        let now = Instant::now();
         if let Ok(guard) = self.cache.read() {
+            if let Some(until) = guard.backoff_until {
+                if now < until {
+                    return guard.snapshot.clone();
+                }
+            }
             if let Some(ts) = guard.last_refresh {
-                if ts.elapsed() < DOCKER_CACHE_TTL {
+                if now.saturating_duration_since(ts) < DOCKER_CACHE_TTL {
                     return guard.snapshot.clone();
                 }
             }
         }
 
-        let fresh = self.refresh_now(bin, host_referenced_ports);
+        let (fresh, failed) = self.refresh_now(bin, host_referenced_ports);
+        let finished_at = Instant::now();
         if let Ok(mut guard) = self.cache.write() {
-            guard.last_refresh = Some(Instant::now());
+            guard.last_refresh = Some(finished_at);
+            guard.backoff_until = if failed {
+                Some(finished_at + DOCKER_ERROR_BACKOFF)
+            } else {
+                None
+            };
             guard.snapshot = fresh.clone();
         }
         fresh
@@ -133,82 +261,376 @@ impl DockerProbe {
     pub fn invalidate_cache(&self) {
         if let Ok(mut guard) = self.cache.write() {
             guard.last_refresh = None;
+            guard.backoff_until = None;
         }
     }
 
-    /// Pause or unpause a Docker container (`docker pause` / `docker unpause`).
-    pub fn pause_container(&self, container_id: &str, pause: bool) -> Result<(), String> {
+    fn ensure_snapshot_populated(&self) {
+        let needs_init = self
+            .cache
+            .read()
+            .map(|g| g.last_refresh.is_none())
+            .unwrap_or(true);
+        if needs_init {
+            let _ = self.collect(&HashSet::new());
+        }
+    }
+
+    fn resolve_in_snapshot(&self, clean_lower_id: &str) -> Option<ContainerInfo> {
+        self.cache.read().ok().and_then(|g| {
+            g.snapshot
+                .containers
+                .iter()
+                .find(|c| container_matches_id(c, clean_lower_id))
+                .cloned()
+        })
+    }
+
+    /// Strictly on-demand `/proc/net/tcp` & `/proc/net/tcp6` probe via `docker exec` (2s timeout per container).
+    /// Updates `tcp_cache` (60s TTL) and patches the cached `DockerSnapshot` in-place so `collect()`
+    /// immediately reflects the fresh connections without forcing another `docker ps` / `inspect`.
+    pub fn probe_container_tcp_on_demand(
+        &self,
+        container_ids: Option<&[String]>,
+    ) -> Result<usize, String> {
         let bin = self
             .docker_bin
             .as_ref()
             .ok_or_else(|| "Docker binary not found on this host".to_string())?;
-        let clean_id = container_id.strip_prefix("docker:").unwrap_or(container_id);
-        let subcmd = if pause { "pause" } else { "unpause" };
-        let output = Command::new(bin)
-            .args([subcmd, clean_id])
-            .output()
-            .map_err(|e| format!("Failed to run docker {}: {}", subcmd, e))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(format!("docker {} failed: {}", subcmd, stderr));
+
+        let need_refresh = self
+            .cache
+            .read()
+            .map(|g| {
+                g.last_refresh
+                    .map(|ts| ts.elapsed() >= DOCKER_CACHE_TTL)
+                    .unwrap_or(true)
+            })
+            .unwrap_or(true);
+
+        let snapshot = if need_refresh {
+            self.collect(&HashSet::new())
+        } else {
+            self.cache
+                .read()
+                .map(|g| g.snapshot.clone())
+                .unwrap_or_default()
+        };
+
+        let mut targets: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        if let Some(ids) = container_ids.filter(|ids| !ids.is_empty()) {
+            for raw_id in ids {
+                let clean_id = validate_container_id(raw_id)?;
+                let matched = snapshot
+                    .containers
+                    .iter()
+                    .find(|c| container_matches_id(c, &clean_id))
+                    .ok_or_else(|| {
+                        format!(
+                            "Container '{}' not found in active Docker snapshot",
+                            clean_id
+                        )
+                    })?;
+                if !matched.paused && seen.insert(matched.short_id.clone()) {
+                    targets.push(matched.short_id.clone());
+                }
+            }
+        } else {
+            for c in &snapshot.containers {
+                if c.is_ai_related && !c.paused && seen.insert(c.short_id.clone()) {
+                    targets.push(c.short_id.clone());
+                }
+            }
         }
+
+        let unsupported_snapshot: HashSet<String> = self
+            .exec_unsupported
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let mut probed_count = 0usize;
+        let mut freshly_probed: Vec<(String, Vec<ContainerTcpConn>)> = Vec::new();
+
+        for short_id in targets {
+            if unsupported_snapshot.contains(&short_id) {
+                continue;
+            }
+            match run_command_with_timeout(
+                bin.as_os_str(),
+                &[
+                    "exec",
+                    &short_id,
+                    "sh",
+                    "-c",
+                    "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true",
+                ],
+                DOCKER_EXEC_TIMEOUT,
+            ) {
+                Ok(out) if out.status.success() => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let conns = parse_proc_net_tcp(&text);
+                    if let Ok(mut tcp_guard) = self.tcp_cache.write() {
+                        tcp_guard.insert(short_id.clone(), (conns.clone(), Instant::now()));
+                    }
+                    freshly_probed.push((short_id, conns));
+                    probed_count += 1;
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if is_exec_unsupported(out.status.code(), &stderr) {
+                        tracing::debug!(
+                            "Marking container {} as exec_unsupported (code={:?}): {}",
+                            short_id,
+                            out.status.code(),
+                            stderr.trim()
+                        );
+                        if let Ok(mut guard) = self.exec_unsupported.write() {
+                            guard.insert(short_id);
+                        }
+                    } else {
+                        tracing::debug!(
+                            "On-demand docker exec failed for {} (code={:?}): {}",
+                            short_id,
+                            out.status.code(),
+                            stderr.trim()
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "On-demand docker exec timed out/failed for {}: {}",
+                        short_id,
+                        err
+                    );
+                }
+            }
+        }
+
+        if !freshly_probed.is_empty() {
+            if let Ok(mut cache_guard) = self.cache.write() {
+                for (short_id, conns) in freshly_probed {
+                    if let Some(&idx) = cache_guard.snapshot.by_id.get(&short_id) {
+                        if let Some(c) = cache_guard.snapshot.containers.get_mut(idx) {
+                            c.active_tcp_conns = conns;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(probed_count)
+    }
+
+    /// Pause or unpause a Docker container (`docker pause` / `docker unpause`) with strict ID validation,
+    /// 5s timeout, and WAL write-ahead journaling.
+    pub fn pause_container(&self, container_id: &str, pause: bool) -> Result<(), String> {
+        self.pause_container_inner(container_id, pause, false)
+    }
+
+    /// Pause a Docker container as an automatic burst-fuse action (`auto_frozen: true` in WAL).
+    pub fn pause_container_auto(&self, container_id: &str) -> Result<(), String> {
+        self.pause_container_inner(container_id, true, true)
+    }
+
+    fn pause_container_inner(
+        &self,
+        container_id: &str,
+        pause: bool,
+        auto_frozen: bool,
+    ) -> Result<(), String> {
+        let clean_id = validate_container_id(container_id)?;
+        let bin = self
+            .docker_bin
+            .as_ref()
+            .ok_or_else(|| "Docker binary not found on this host".to_string())?;
+
+        self.ensure_snapshot_populated();
+        let matched = self.resolve_in_snapshot(&clean_id);
+        let canonical_id = matched
+            .as_ref()
+            .map(|c| c.short_id.to_ascii_lowercase())
+            .unwrap_or_else(|| clean_id[..12].to_string());
+
+        if pause {
+            if matched.is_none() {
+                return Err(format!(
+                    "Container '{}' not found in active Docker snapshot",
+                    clean_id
+                ));
+            }
+
+            if let Some(ref journal) = self.journal {
+                journal.record_paused_container(PausedContainerRecord {
+                    container_id: canonical_id.clone(),
+                    auto_frozen,
+                    paused_at_ms: now_ms(),
+                });
+            }
+
+            let output = match run_command_with_timeout(
+                bin.as_os_str(),
+                &["pause", &canonical_id],
+                DOCKER_CONTROL_TIMEOUT,
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    if let Some(ref journal) = self.journal {
+                        journal.remove_paused_container(&canonical_id);
+                    }
+                    return Err(format!("Failed to run docker pause: {}", err));
+                }
+            };
+
+            if !output.status.success() {
+                if let Some(ref journal) = self.journal {
+                    journal.remove_paused_container(&canonical_id);
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(format!("docker pause failed: {}", stderr));
+            }
+
+            if let Ok(mut guard) = self.paused_containers.write() {
+                guard.insert(canonical_id);
+            }
+        } else {
+            let is_tracked = self
+                .paused_containers
+                .read()
+                .map(|g| g.contains(&canonical_id))
+                .unwrap_or(false);
+            if matched.is_none() && !is_tracked {
+                return Err(format!(
+                    "Container '{}' not found in active Docker snapshot or paused state",
+                    clean_id
+                ));
+            }
+
+            let output = run_command_with_timeout(
+                bin.as_os_str(),
+                &["unpause", &canonical_id],
+                DOCKER_CONTROL_TIMEOUT,
+            )
+            .map_err(|e| format!("Failed to run docker unpause: {}", e))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(format!("docker unpause failed: {}", stderr));
+            }
+
+            if let Ok(mut guard) = self.paused_containers.write() {
+                guard.remove(&canonical_id);
+            }
+            if let Some(ref journal) = self.journal {
+                journal.remove_paused_container(&canonical_id);
+            }
+        }
+
         self.invalidate_cache();
         Ok(())
     }
 
-    /// Disconnect or reconnect a Docker container's primary network (`docker network disconnect/connect`).
+    /// Disconnect or reconnect a Docker container's primary network (`docker network disconnect/connect`)
+    /// with strict ID & network validation, 5s timeout, and WAL write-ahead journaling.
     pub fn set_network_disconnected(
         &self,
         container_id: &str,
         disconnect: bool,
     ) -> Result<(), String> {
+        let clean_id = validate_container_id(container_id)?;
         let bin = self
             .docker_bin
             .as_ref()
             .ok_or_else(|| "Docker binary not found on this host".to_string())?;
-        let clean_id = container_id.strip_prefix("docker:").unwrap_or(container_id);
+
+        self.ensure_snapshot_populated();
+        let matched = self.resolve_in_snapshot(&clean_id);
+        let canonical_id = matched
+            .as_ref()
+            .map(|c| c.short_id.to_ascii_lowercase())
+            .unwrap_or_else(|| clean_id[..12].to_string());
 
         if disconnect {
-            // Find container's primary network from cache or inspect
-            let net_name = self
-                .cache
-                .read()
-                .ok()
-                .and_then(|g| {
-                    g.snapshot
-                        .containers
-                        .iter()
-                        .find(|c| c.short_id == clean_id || c.id.starts_with(clean_id))
-                        .and_then(|c| c.primary_network.clone())
-                })
-                .unwrap_or_else(|| "bridge".to_string());
+            let Some(info) = matched else {
+                return Err(format!(
+                    "Container '{}' not found in active Docker snapshot",
+                    clean_id
+                ));
+            };
 
-            let output = Command::new(bin)
-                .args(["network", "disconnect", &net_name, clean_id])
-                .output()
-                .map_err(|e| format!("Failed to run docker network disconnect: {}", e))?;
+            let raw_net_name = info
+                .primary_network
+                .unwrap_or_else(|| "bridge".to_string());
+            let net_name = validate_network_name(&raw_net_name)?;
+
+            if let Some(ref journal) = self.journal {
+                journal.record_disconnected_network(DisconnectedNetworkRecord {
+                    container_id: canonical_id.clone(),
+                    network_name: net_name.clone(),
+                    disconnected_at_ms: now_ms(),
+                });
+            }
+
+            let output = match run_command_with_timeout(
+                bin.as_os_str(),
+                &["network", "disconnect", &net_name, &canonical_id],
+                DOCKER_CONTROL_TIMEOUT,
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    if let Some(ref journal) = self.journal {
+                        journal.remove_disconnected_network(&canonical_id);
+                    }
+                    return Err(format!("Failed to run docker network disconnect: {}", err));
+                }
+            };
+
             if !output.status.success() {
+                if let Some(ref journal) = self.journal {
+                    journal.remove_disconnected_network(&canonical_id);
+                }
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 return Err(format!("docker network disconnect failed: {}", stderr));
             }
+
             if let Ok(mut guard) = self.disconnected_networks.write() {
-                guard.insert(clean_id.to_string(), net_name);
+                guard.insert(canonical_id, net_name);
             }
         } else {
-            let net_name = self
+            let tracked_net = self
                 .disconnected_networks
-                .write()
+                .read()
                 .ok()
-                .and_then(|mut g| g.remove(clean_id))
-                .unwrap_or_else(|| "bridge".to_string());
+                .and_then(|g| g.get(&canonical_id).cloned());
+            if matched.is_none() && tracked_net.is_none() {
+                return Err(format!(
+                    "Container '{}' not found in active Docker snapshot or disconnected state",
+                    clean_id
+                ));
+            }
 
-            let output = Command::new(bin)
-                .args(["network", "connect", &net_name, clean_id])
-                .output()
-                .map_err(|e| format!("Failed to run docker network connect: {}", e))?;
+            let raw_net_name = tracked_net.unwrap_or_else(|| "bridge".to_string());
+            let net_name = validate_network_name(&raw_net_name)?;
+
+            let output = run_command_with_timeout(
+                bin.as_os_str(),
+                &["network", "connect", &net_name, &canonical_id],
+                DOCKER_CONTROL_TIMEOUT,
+            )
+            .map_err(|e| format!("Failed to run docker network connect: {}", e))?;
+
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 return Err(format!("docker network connect failed: {}", stderr));
+            }
+
+            if let Ok(mut guard) = self.disconnected_networks.write() {
+                guard.remove(&canonical_id);
+            }
+            if let Some(ref journal) = self.journal {
+                journal.remove_disconnected_network(&canonical_id);
             }
         }
 
@@ -216,15 +638,262 @@ impl DockerProbe {
         Ok(())
     }
 
+    /// Restore all containers paused or disconnected by this Lucent instance (e.g. on graceful shutdown).
+    pub fn restore_all_controls(&self) {
+        let paused_ids: Vec<String> = self
+            .paused_containers
+            .write()
+            .map(|mut g| g.drain().collect())
+            .unwrap_or_default();
+        let disconnected: Vec<(String, String)> = self
+            .disconnected_networks
+            .write()
+            .map(|mut g| g.drain().collect())
+            .unwrap_or_default();
+
+        if paused_ids.is_empty() && disconnected.is_empty() {
+            return;
+        }
+
+        let Some(ref bin) = self.docker_bin else {
+            tracing::warn!(
+                "Cannot restore {} paused containers and {} disconnected networks: Docker binary not found",
+                paused_ids.len(),
+                disconnected.len()
+            );
+            if let Some(ref journal) = self.journal {
+                for cid in &paused_ids {
+                    journal.remove_paused_container(cid);
+                }
+                for (cid, _) in &disconnected {
+                    journal.remove_disconnected_network(cid);
+                }
+            }
+            return;
+        };
+
+        for cid in paused_ids {
+            match validate_container_id(&cid) {
+                Ok(clean_id) => {
+                    match run_command_with_timeout(
+                        bin.as_os_str(),
+                        &["unpause", &clean_id],
+                        DOCKER_CONTROL_TIMEOUT,
+                    ) {
+                        Ok(out) if out.status.success() => {
+                            tracing::info!("Restored paused Docker container {}", clean_id);
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            tracing::warn!(
+                                "Failed to unpause Docker container {} during restore: {}",
+                                clean_id,
+                                stderr
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Timed out/failed unpausing Docker container {} during restore: {}",
+                                clean_id,
+                                err
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("Skipping invalid paused container ID '{}': {}", cid, err);
+                }
+            }
+            if let Some(ref journal) = self.journal {
+                journal.remove_paused_container(&cid);
+            }
+        }
+
+        for (cid, net_name) in disconnected {
+            match (validate_container_id(&cid), validate_network_name(&net_name)) {
+                (Ok(clean_id), Ok(clean_net)) => {
+                    match run_command_with_timeout(
+                        bin.as_os_str(),
+                        &["network", "connect", &clean_net, &clean_id],
+                        DOCKER_CONTROL_TIMEOUT,
+                    ) {
+                        Ok(out) if out.status.success() => {
+                            tracing::info!(
+                                "Reconnected Docker container {} to network {}",
+                                clean_id,
+                                clean_net
+                            );
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            tracing::warn!(
+                                "Failed to reconnect Docker container {} to {} during restore: {}",
+                                clean_id,
+                                clean_net,
+                                stderr
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Timed out/failed reconnecting Docker container {} to {} during restore: {}",
+                                clean_id,
+                                clean_net,
+                                err
+                            );
+                        }
+                    }
+                }
+                (id_res, net_res) => {
+                    tracing::warn!(
+                        "Skipping invalid disconnected network record during restore ({:?}, {:?})",
+                        id_res,
+                        net_res
+                    );
+                }
+            }
+            if let Some(ref journal) = self.journal {
+                journal.remove_disconnected_network(&cid);
+            }
+        }
+
+        self.invalidate_cache();
+    }
+
+    /// Startup crash recovery: unpause and reconnect containers recorded in a stale `ControlJournal` WAL.
+    pub fn recover_from_records(
+        &self,
+        paused: &[PausedContainerRecord],
+        disconnected: &[DisconnectedNetworkRecord],
+    ) {
+        if paused.is_empty() && disconnected.is_empty() {
+            return;
+        }
+
+        let Some(ref bin) = self.docker_bin else {
+            tracing::warn!(
+                "Skipping Docker WAL recovery ({} paused, {} disconnected): Docker binary not found",
+                paused.len(),
+                disconnected.len()
+            );
+            return;
+        };
+
+        for rec in paused {
+            match validate_container_id(&rec.container_id) {
+                Ok(clean_id) => {
+                    match run_command_with_timeout(
+                        bin.as_os_str(),
+                        &["unpause", &clean_id],
+                        DOCKER_CONTROL_TIMEOUT,
+                    ) {
+                        Ok(out) if out.status.success() => {
+                            tracing::info!(
+                                "Recovered stale paused Docker container {} (auto_frozen={})",
+                                clean_id,
+                                rec.auto_frozen
+                            );
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            tracing::warn!(
+                                "Docker WAL recovery unpause failed for {}: {}",
+                                clean_id,
+                                stderr
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Docker WAL recovery unpause timed out/failed for {}: {}",
+                                clean_id,
+                                err
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Skipping invalid paused container record '{}' in WAL recovery: {}",
+                        rec.container_id,
+                        err
+                    );
+                }
+            }
+        }
+
+        for rec in disconnected {
+            match (
+                validate_container_id(&rec.container_id),
+                validate_network_name(&rec.network_name),
+            ) {
+                (Ok(clean_id), Ok(clean_net)) => {
+                    match run_command_with_timeout(
+                        bin.as_os_str(),
+                        &["network", "connect", &clean_net, &clean_id],
+                        DOCKER_CONTROL_TIMEOUT,
+                    ) {
+                        Ok(out) if out.status.success() => {
+                            tracing::info!(
+                                "Recovered stale disconnected Docker container {} on network {}",
+                                clean_id,
+                                clean_net
+                            );
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            tracing::warn!(
+                                "Docker WAL recovery network connect failed for {} on {}: {}",
+                                clean_id,
+                                clean_net,
+                                stderr
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Docker WAL recovery network connect timed out/failed for {} on {}: {}",
+                                clean_id,
+                                clean_net,
+                                err
+                            );
+                        }
+                    }
+                }
+                (id_res, net_res) => {
+                    tracing::warn!(
+                        "Skipping invalid disconnected network record in WAL recovery ({:?}, {:?})",
+                        id_res,
+                        net_res
+                    );
+                }
+            }
+        }
+
+        self.invalidate_cache();
+    }
+
+    /// Background refresh: ONLY runs `docker ps -q --no-trunc` (2s timeout) + batched `docker inspect` (3s timeout).
+    /// Never runs `docker exec`; merges fresh (< 60s) on-demand `tcp_cache` entries and prunes dead containers.
+    /// Returns `(snapshot, failed)` where `failed == true` triggers `DOCKER_ERROR_BACKOFF`.
     fn refresh_now(
         &self,
-        bin: &PathBuf,
+        bin: &Path,
         host_referenced_ports: &HashSet<u16>,
-    ) -> DockerSnapshot {
-        // 1. Single fast `docker ps -q` call to check daemon availability and running/paused container IDs
-        let ps_out = match Command::new(bin).args(["ps", "-q", "--no-trunc"]).output() {
+    ) -> (DockerSnapshot, bool) {
+        // 1. Single fast `docker ps -q --no-trunc` call with strict 2s timeout
+        let ps_out = match run_command_with_timeout(
+            bin.as_os_str(),
+            &["ps", "-q", "--no-trunc"],
+            DOCKER_PS_TIMEOUT,
+        ) {
             Ok(out) if out.status.success() => out,
-            _ => return DockerSnapshot::default(),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                tracing::debug!("docker ps exited non-zero (entering backoff): {}", stderr);
+                return (DockerSnapshot::default(), true);
+            }
+            Err(err) => {
+                tracing::warn!("docker ps failed/timed out (entering backoff): {}", err);
+                return (DockerSnapshot::default(), true);
+            }
         };
 
         let ids: Vec<String> = String::from_utf8_lossy(&ps_out.stdout)
@@ -234,22 +903,46 @@ impl DockerProbe {
             .collect();
 
         if ids.is_empty() {
-            return DockerSnapshot {
-                available: true,
-                ..Default::default()
-            };
-        }
-
-        // 2. Batch `docker inspect` for all active containers in a single CLI call
-        let mut inspect_args = vec!["inspect".to_string()];
-        inspect_args.extend(ids.iter().cloned());
-        let inspect_out = match Command::new(bin).args(&inspect_args).output() {
-            Ok(out) if out.status.success() => out,
-            _ => {
-                return DockerSnapshot {
+            if let Ok(mut tcp_guard) = self.tcp_cache.write() {
+                tcp_guard.clear();
+            }
+            if let Ok(mut exec_guard) = self.exec_unsupported.write() {
+                exec_guard.clear();
+            }
+            return (
+                DockerSnapshot {
                     available: true,
                     ..Default::default()
-                };
+                },
+                false,
+            );
+        }
+
+        // 2. Single batched `docker inspect` for all active containers with strict 3s timeout
+        let mut inspect_args: Vec<&str> = Vec::with_capacity(ids.len() + 1);
+        inspect_args.push("inspect");
+        inspect_args.extend(ids.iter().map(String::as_str));
+
+        let inspect_out = match run_command_with_timeout(
+            bin.as_os_str(),
+            &inspect_args,
+            DOCKER_INSPECT_TIMEOUT,
+        ) {
+            Ok(out) if out.status.success() => out,
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                tracing::warn!(
+                    "docker inspect exited non-zero (entering backoff): {}",
+                    stderr
+                );
+                return (DockerSnapshot::default(), true);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "docker inspect failed/timed out (entering backoff): {}",
+                    err
+                );
+                return (DockerSnapshot::default(), true);
             }
         };
 
@@ -260,7 +953,12 @@ impl DockerProbe {
         let mut ai_compose_projects: HashSet<String> = HashSet::new();
 
         for entry in raw_list {
-            let short_id = entry.id.chars().take(12).collect::<String>();
+            let short_id = entry
+                .id
+                .chars()
+                .take(12)
+                .collect::<String>()
+                .to_ascii_lowercase();
             let name = entry.name.trim_start_matches('/').to_string();
             let image = entry.config.image.clone();
             let compose_project = entry
@@ -331,7 +1029,8 @@ impl DockerProbe {
             if !c.is_ai_related {
                 if let Some(ref proj) = c.compose_project {
                     if ai_compose_projects.contains(proj)
-                        || is_companion_infra(&c.name, &c.image) && ai_compose_projects.contains(proj)
+                        || is_companion_infra(&c.name, &c.image)
+                            && ai_compose_projects.contains(proj)
                     {
                         c.is_ai_related = true;
                     }
@@ -339,10 +1038,23 @@ impl DockerProbe {
             }
         }
 
-        // Read `/proc/net/tcp` and `/proc/net/tcp6` ONLY for AI-related / host-linked non-paused containers
-        for c in &mut containers {
-            if c.is_ai_related && !c.paused {
-                c.active_tcp_conns = read_container_proc_tcp(bin, &c.short_id);
+        // Merge fresh (< 60s) on-demand TCP cache entries & prune dead container IDs (NO background docker exec)
+        let now = Instant::now();
+        let live_short_ids: HashSet<String> =
+            containers.iter().map(|c| c.short_id.clone()).collect();
+
+        if let Ok(mut exec_guard) = self.exec_unsupported.write() {
+            exec_guard.retain(|cid| live_short_ids.contains(cid));
+        }
+        if let Ok(mut tcp_guard) = self.tcp_cache.write() {
+            tcp_guard.retain(|cid, (_, ts)| {
+                live_short_ids.contains(cid)
+                    && now.saturating_duration_since(*ts) < DOCKER_TCP_CACHE_TTL
+            });
+            for c in &mut containers {
+                if let Some((conns, _)) = tcp_guard.get(&c.short_id) {
+                    c.active_tcp_conns = conns.clone();
+                }
             }
         }
 
@@ -360,13 +1072,16 @@ impl DockerProbe {
             }
         }
 
-        DockerSnapshot {
-            available: true,
-            containers,
-            host_port_to_container,
-            ip_to_container,
-            by_id,
-        }
+        (
+            DockerSnapshot {
+                available: true,
+                containers,
+                host_port_to_container,
+                ip_to_container,
+                by_id,
+            },
+            false,
+        )
     }
 }
 
@@ -383,6 +1098,26 @@ fn find_docker_binary() -> Option<PathBuf> {
     for path in candidates {
         if path.is_file() {
             return Some(path);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        return find_docker_in_path_var(&path_var);
+    }
+    None
+}
+
+fn find_docker_in_path_var(path_var: &OsStr) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let names: &[&str] = &["docker.exe", "docker"];
+    #[cfg(not(windows))]
+    let names: &[&str] = &["docker"];
+
+    for dir in std::env::split_paths(path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -402,26 +1137,6 @@ fn is_companion_infra(name: &str, image: &str) -> bool {
     COMPANION_INFRA_KEYWORDS
         .iter()
         .any(|kw| ln.contains(kw) || li.contains(kw))
-}
-
-fn read_container_proc_tcp(bin: &PathBuf, short_id: &str) -> Vec<ContainerTcpConn> {
-    let output = Command::new(bin)
-        .args([
-            "exec",
-            short_id,
-            "sh",
-            "-c",
-            "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true",
-        ])
-        .output();
-
-    match output {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            parse_proc_net_tcp(&text)
-        }
-        _ => Vec::new(),
-    }
 }
 
 /// Pure deterministic Linux `/proc/net/tcp` & `/proc/net/tcp6` parser.
@@ -540,4 +1255,486 @@ struct DockerPortBinding {
 struct DockerNetworkEndpoint {
     #[serde(rename = "IPAddress", default)]
     ip_address: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lucent-docker-probe-{}-{}-{}",
+            prefix,
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[cfg(unix)]
+    fn write_mock_docker_script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("mock-docker.sh");
+        let full = format!("#!/bin/sh\n{}\n", body);
+        fs::write(&path, full).expect("write mock docker script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("chmod mock docker script");
+        path
+    }
+
+    #[test]
+    fn test_validate_container_id_and_network_name() {
+        assert_eq!(
+            validate_container_id("docker:AABBCCDDEEFF").unwrap(),
+            "aabbccddeeff"
+        );
+        assert_eq!(
+            validate_container_id("0123456789abcdef0123456789abcdef").unwrap(),
+            "0123456789abcdef0123456789abcdef"
+        );
+
+        assert!(validate_container_id("").is_err());
+        assert!(validate_container_id("docker:").is_err());
+        assert!(validate_container_id("--all").is_err());
+        assert!(validate_container_id("-aabbccddeeff").is_err());
+        assert!(validate_container_id("aabbccddeef").is_err()); // 11 chars (< 12)
+        assert!(validate_container_id(&"a".repeat(65)).is_err()); // 65 chars (> 64)
+        assert!(validate_container_id("aabbccddeefg").is_err()); // non-hex 'g'
+        assert!(validate_container_id("aabbccddeeff;id").is_err());
+
+        assert_eq!(validate_network_name("llm-net_1.0").unwrap(), "llm-net_1.0");
+        assert!(validate_network_name("").is_err());
+        assert!(validate_network_name("--force").is_err());
+        assert!(validate_network_name("bad net").is_err());
+        assert!(validate_network_name("net;rm").is_err());
+    }
+
+    #[test]
+    fn test_find_docker_in_path_var() {
+        let dir = unique_temp_dir("path-fallback");
+        let bin_name = if cfg!(windows) {
+            "docker.exe"
+        } else {
+            "docker"
+        };
+        let fake_docker = dir.join(bin_name);
+        fs::write(&fake_docker, b"").expect("create fake docker binary");
+
+        let joined = std::env::join_paths([dir.as_path()]).expect("join PATH");
+        assert_eq!(find_docker_in_path_var(&joined), Some(fake_docker));
+
+        let empty_dir = unique_temp_dir("path-empty");
+        let empty_joined = std::env::join_paths([empty_dir.as_path()]).expect("join PATH");
+        assert_eq!(find_docker_in_path_var(&empty_joined), None);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn test_parse_proc_net_tcp_filters_established_and_non_loopback() {
+        let sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 030012AC:1389 08080808:01BB 01 00000000:00000000 00:00000000 00000000     0        0 12345
+   1: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        0 12346
+   2: 030012AC:1389 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12347
+";
+        let conns = parse_proc_net_tcp(sample);
+        assert_eq!(conns.len(), 1);
+        assert_eq!(
+            conns[0],
+            ContainerTcpConn {
+                local_ip: "172.18.0.3".to_string(),
+                local_port: 5001,
+                remote_ip: "8.8.8.8".to_string(),
+                remote_port: 443,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_background_refresh_skips_exec_and_on_demand_probe_updates_cache_and_neg_cache() {
+        let dir = unique_temp_dir("on-demand");
+        let log_file = dir.join("calls.log");
+        let c1_full = "1111111111112222222222223333333333334444444444445555555555556666";
+        let c1_short = "111111111111";
+        let c2_full = "aaaaaaaaaaaabbbbbbbbbbbbccccccccccccddddddddddddeeeeeeeeeeeeffff";
+        let c2_short = "aaaaaaaaaaaa";
+
+        let script = format!(
+            r#"
+echo "$@" >> "{log}"
+case "$1" in
+  ps)
+    printf '%s\n%s\n' "{c1_full}" "{c2_full}"
+    ;;
+  inspect)
+    cat <<'EOF'
+[
+  {{
+    "Id": "{c1_full}",
+    "Name": "/litellm-proxy",
+    "State": {{ "Paused": false }},
+    "Config": {{ "Image": "ghcr.io/berriai/litellm:latest", "Labels": {{}} }},
+    "NetworkSettings": {{
+      "Ports": {{ "4000/tcp": [{{ "HostPort": "4000" }}] }},
+      "Networks": {{ "llm-net": {{ "IPAddress": "172.18.0.3" }} }}
+    }}
+  }},
+  {{
+    "Id": "{c2_full}",
+    "Name": "/ollama-distroless",
+    "State": {{ "Paused": false }},
+    "Config": {{ "Image": "ollama/ollama:latest", "Labels": {{}} }},
+    "NetworkSettings": {{
+      "Ports": {{}},
+      "Networks": {{ "llm-net": {{ "IPAddress": "172.18.0.4" }} }}
+    }}
+  }}
+]
+EOF
+    ;;
+  exec)
+    if [ "$2" = "{c1_short}" ]; then
+      printf '  sl  local_address rem_address   st\n   0: 030012AC:1389 08080808:01BB 01\n'
+      exit 0
+    else
+      printf 'OCI runtime exec failed: executable file not found in $PATH\n' >&2
+      exit 127
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            log = log_file.display(),
+            c1_full = c1_full,
+            c2_full = c2_full,
+            c1_short = c1_short,
+        );
+
+        let bin = write_mock_docker_script(&dir, &script);
+        let probe = DockerProbe::with_binary_and_journal(Some(bin), None);
+
+        // 1. Background collect must NOT run `docker exec`
+        let snap1 = probe.collect(&HashSet::new());
+        assert!(snap1.available);
+        assert_eq!(snap1.containers.len(), 2);
+        assert!(snap1.containers.iter().all(|c| c.active_tcp_conns.is_empty()));
+        let log_after_collect = fs::read_to_string(&log_file).unwrap();
+        assert!(!log_after_collect.contains("exec "));
+
+        // 2. On-demand probe runs exec for both AI containers:
+        //    c1 succeeds (probed_count == 1), c2 fails with 127 -> negative-cached
+        let count = probe.probe_container_tcp_on_demand(None).unwrap();
+        assert_eq!(count, 1);
+
+        // 3. Immediate collect() reflects fresh connections in-place WITHOUT another ps/inspect
+        let snap2 = probe.collect(&HashSet::new());
+        let c1_idx = snap2.by_id[c1_short];
+        assert_eq!(snap2.containers[c1_idx].active_tcp_conns.len(), 1);
+        assert_eq!(snap2.containers[c1_idx].active_tcp_conns[0].remote_ip, "8.8.8.8");
+
+        let log_after_first_probe = fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            log_after_first_probe.lines().filter(|l| l.starts_with("ps ")).count(),
+            1
+        );
+        assert_eq!(
+            log_after_first_probe
+                .lines()
+                .filter(|l| l.starts_with(&format!("exec {}", c2_short)))
+                .count(),
+            1
+        );
+
+        // 4. Second on-demand probe skips c2 due to `exec_unsupported` negative cache
+        let count2 = probe.probe_container_tcp_on_demand(None).unwrap();
+        assert_eq!(count2, 1);
+        let log_after_second_probe = fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            log_after_second_probe
+                .lines()
+                .filter(|l| l.starts_with(&format!("exec {}", c2_short)))
+                .count(),
+            1
+        );
+
+        // 5. Explicit unknown or invalid container ID is rejected
+        assert!(probe
+            .probe_container_tcp_on_demand(Some(&["--bad".to_string()]))
+            .is_err());
+        assert!(probe
+            .probe_container_tcp_on_demand(Some(&["deadbeef1234".to_string()]))
+            .is_err());
+
+        // 6. After cache invalidation, refresh_now merges fresh tcp_cache without running exec
+        probe.invalidate_cache();
+        let snap3 = probe.collect(&HashSet::new());
+        let c1_idx3 = snap3.by_id[c1_short];
+        assert_eq!(snap3.containers[c1_idx3].active_tcp_conns.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pause_disconnect_wal_rollback_restore_and_recovery() {
+        let dir = unique_temp_dir("wal-controls");
+        let log_file = dir.join("calls.log");
+        let fail_flag = dir.join("fail_pause");
+        let wal_path = dir.join("active_controls.json");
+        let c1_full = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let c1_short = "abcdef012345";
+
+        let script = format!(
+            r#"
+echo "$@" >> "{log}"
+case "$1" in
+  ps)
+    printf '%s\n' "{c1_full}"
+    ;;
+  inspect)
+    cat <<'EOF'
+[
+  {{
+    "Id": "{c1_full}",
+    "Name": "/dify-api",
+    "State": {{ "Paused": false }},
+    "Config": {{ "Image": "langgenius/dify-api:latest", "Labels": {{}} }},
+    "NetworkSettings": {{
+      "Ports": {{}},
+      "Networks": {{ "dify-net": {{ "IPAddress": "172.19.0.2" }} }}
+    }}
+  }}
+]
+EOF
+    ;;
+  pause)
+    if [ -f "{fail_flag}" ]; then
+      printf 'daemon busy\n' >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  unpause)
+    exit 0
+    ;;
+  network)
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            log = log_file.display(),
+            fail_flag = fail_flag.display(),
+            c1_full = c1_full,
+        );
+
+        let bin = write_mock_docker_script(&dir, &script);
+        let journal = Arc::new(ControlJournal::with_path(Some(wal_path.clone())));
+        let probe = DockerProbe::with_binary_and_journal(Some(bin.clone()), Some(journal.clone()));
+
+        // Reject invalid / unknown container IDs before running any docker command
+        assert!(probe.pause_container("--all", true).is_err());
+        assert!(probe.pause_container("000000000000", true).is_err());
+
+        // Simulate docker pause failure -> WAL must roll back cleanly
+        fs::write(&fail_flag, b"1").unwrap();
+        assert!(probe.pause_container(&format!("docker:{}", c1_short), true).is_err());
+        assert!(journal.snapshot_controls().paused_containers.is_empty());
+        assert!(probe.paused_set().is_empty());
+        fs::remove_file(&fail_flag).unwrap();
+
+        // Auto-pause succeeds -> recorded in paused_containers and WAL with auto_frozen=true
+        probe.pause_container_auto(c1_short).unwrap();
+        assert!(probe.paused_set().contains(c1_short));
+        let wal_snap = journal.snapshot_controls();
+        assert_eq!(wal_snap.paused_containers.len(), 1);
+        assert_eq!(wal_snap.paused_containers[0].container_id, c1_short);
+        assert!(wal_snap.paused_containers[0].auto_frozen);
+
+        // Network disconnect succeeds -> recorded in disconnected_networks and WAL
+        probe.set_network_disconnected(c1_short, true).unwrap();
+        assert!(probe.disconnected_set().contains(c1_short));
+        let wal_snap2 = journal.snapshot_controls();
+        assert_eq!(wal_snap2.disconnected_networks.len(), 1);
+        assert_eq!(wal_snap2.disconnected_networks[0].network_name, "dify-net");
+
+        // restore_all_controls unpauses, reconnects, and removes WAL records
+        probe.restore_all_controls();
+        assert!(probe.paused_set().is_empty());
+        assert!(probe.disconnected_set().is_empty());
+        assert!(journal.snapshot_controls().is_empty());
+
+        // recover_from_records skips invalid entries and restores valid entries
+        probe.recover_from_records(
+            &[
+                PausedContainerRecord {
+                    container_id: "--evil".to_string(),
+                    auto_frozen: false,
+                    paused_at_ms: 1,
+                },
+                PausedContainerRecord {
+                    container_id: c1_short.to_string(),
+                    auto_frozen: true,
+                    paused_at_ms: 2,
+                },
+            ],
+            &[
+                DisconnectedNetworkRecord {
+                    container_id: c1_short.to_string(),
+                    network_name: "--bad-net".to_string(),
+                    disconnected_at_ms: 3,
+                },
+                DisconnectedNetworkRecord {
+                    container_id: c1_short.to_string(),
+                    network_name: "dify-net".to_string(),
+                    disconnected_at_ms: 4,
+                },
+            ],
+        );
+
+        let log_contents = fs::read_to_string(&log_file).unwrap();
+        assert!(!log_contents.contains("--evil"));
+        assert!(!log_contents.contains("--bad-net"));
+        assert!(log_contents.contains(&format!("unpause {}", c1_short)));
+        assert!(log_contents.contains(&format!("network connect dify-net {}", c1_short)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_error_backoff_prevents_hammering_failed_daemon() {
+        let dir = unique_temp_dir("backoff");
+        let log_file = dir.join("calls.log");
+        let script = format!(
+            r#"
+echo "$@" >> "{log}"
+exit 1
+"#,
+            log = log_file.display()
+        );
+        let bin = write_mock_docker_script(&dir, &script);
+        let probe = DockerProbe::with_binary_and_journal(Some(bin), None);
+
+        let snap1 = probe.collect(&HashSet::new());
+        assert!(!snap1.available);
+        let snap2 = probe.collect(&HashSet::new());
+        assert!(!snap2.available);
+
+        // Second collect() must be served from 15s backoff without calling `docker ps` again
+        let calls = fs::read_to_string(&log_file).unwrap();
+        assert_eq!(calls.lines().count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_inspect_failure_triggers_backoff_and_dead_containers_pruned_from_caches() {
+        let dir = unique_temp_dir("prune-and-inspect-backoff");
+        let log_file = dir.join("calls.log");
+        let mode_file = dir.join("mode");
+        let c1_full = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        let c1_short = "1234567890ab";
+        let c2_full = "fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321";
+        let c2_short = "fedcba098765";
+
+        let script = format!(
+            r#"
+echo "$@" >> "{log}"
+MODE=$(cat "{mode}" 2>/dev/null || echo "normal")
+case "$1" in
+  ps)
+    if [ "$MODE" = "empty" ]; then
+      exit 0
+    fi
+    printf '%s\n%s\n' "{c1_full}" "{c2_full}"
+    ;;
+  inspect)
+    if [ "$MODE" = "fail_inspect" ]; then
+      printf 'inspect timeout or error\n' >&2
+      exit 1
+    fi
+    cat <<'EOF'
+[
+  {{
+    "Id": "{c1_full}",
+    "Name": "/litellm-a",
+    "State": {{ "Paused": false }},
+    "Config": {{ "Image": "litellm:latest", "Labels": {{}} }},
+    "NetworkSettings": {{ "Ports": {{}}, "Networks": {{ "llm-net": {{ "IPAddress": "172.20.0.2" }} }} }}
+  }},
+  {{
+    "Id": "{c2_full}",
+    "Name": "/ollama-b",
+    "State": {{ "Paused": false }},
+    "Config": {{ "Image": "ollama:latest", "Labels": {{}} }},
+    "NetworkSettings": {{ "Ports": {{}}, "Networks": {{ "llm-net": {{ "IPAddress": "172.20.0.3" }} }} }}
+  }}
+]
+EOF
+    ;;
+  exec)
+    if [ "$2" = "{c1_short}" ]; then
+      printf '  sl  local_address rem_address   st\n   0: 020014AC:1389 01010101:01BB 01\n'
+      exit 0
+    fi
+    printf 'sh: not found\n' >&2
+    exit 127
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            log = log_file.display(),
+            mode = mode_file.display(),
+            c1_full = c1_full,
+            c2_full = c2_full,
+            c1_short = c1_short,
+        );
+
+        let bin = write_mock_docker_script(&dir, &script);
+        let probe = DockerProbe::with_binary_and_journal(Some(bin), None);
+
+        // Populate snapshot + tcp_cache (c1) + exec_unsupported (c2)
+        let _ = probe.collect(&HashSet::new());
+        assert_eq!(probe.probe_container_tcp_on_demand(None).unwrap(), 1);
+        assert!(probe.tcp_cache.read().unwrap().contains_key(c1_short));
+        assert!(probe.exec_unsupported.read().unwrap().contains(c2_short));
+
+        // When no containers remain, refresh prunes both tcp_cache and exec_unsupported
+        fs::write(&mode_file, "empty").unwrap();
+        probe.invalidate_cache();
+        let empty_snap = probe.collect(&HashSet::new());
+        assert!(empty_snap.available);
+        assert!(empty_snap.containers.is_empty());
+        assert!(probe.tcp_cache.read().unwrap().is_empty());
+        assert!(probe.exec_unsupported.read().unwrap().is_empty());
+
+        // When `docker inspect` fails, probe enters backoff so immediate retry does not re-run docker
+        fs::write(&mode_file, "fail_inspect").unwrap();
+        probe.invalidate_cache();
+        let fail_snap1 = probe.collect(&HashSet::new());
+        assert!(!fail_snap1.available);
+        let calls_after_fail = fs::read_to_string(&log_file).unwrap().lines().count();
+        let fail_snap2 = probe.collect(&HashSet::new());
+        assert!(!fail_snap2.available);
+        let calls_after_backoff = fs::read_to_string(&log_file).unwrap().lines().count();
+        assert_eq!(calls_after_fail, calls_after_backoff);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

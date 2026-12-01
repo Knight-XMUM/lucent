@@ -154,7 +154,7 @@ impl NetRateCollector {
         let child_slot = self.child.clone();
 
         std::thread::Builder::new()
-            .name("aegis-nettop-collector".to_string())
+            .name("lucent-nettop-collector".to_string())
             .spawn(move || {
                 let mut cmd = Command::new("script");
                 cmd.args([
@@ -225,6 +225,13 @@ impl NetRateCollector {
             .read()
             .map(|g| g.snapshot(Instant::now()))
             .unwrap_or_default()
+    }
+
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|c| c.id()))
     }
 
     pub fn stop(&self) {

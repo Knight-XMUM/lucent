@@ -40,6 +40,9 @@ fn set_process_stopped(
     stopped: bool,
 ) -> Result<MonitorSnapshot, String> {
     state.os_probe.set_process_stopped(pid, stopped)?;
+    if !stopped {
+        state.clear_auto_frozen_for_pid(pid);
+    }
     Ok(state.broadcast_now())
 }
 
@@ -62,8 +65,52 @@ fn set_burst_fuse_config(
     state: State<'_, Arc<AppState>>,
     threshold_mb: u64,
     auto_freeze: bool,
+    auto_resume_secs: Option<u64>,
 ) -> MonitorSnapshot {
-    state.set_burst_fuse_config(threshold_mb, auto_freeze)
+    state.set_burst_fuse_config(threshold_mb, auto_freeze, auto_resume_secs)
+}
+
+#[tauri::command]
+async fn probe_docker_connections(
+    state: State<'_, Arc<AppState>>,
+    container_ids: Option<Vec<String>>,
+) -> Result<MonitorSnapshot, String> {
+    let app_state = state.inner().clone();
+    tokio::task::spawn_blocking(move || app_state.probe_docker_connections(container_ids))
+        .await
+        .map_err(|err| format!("Docker probe task failed: {}", err))?
+}
+
+async fn wait_for_termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sighup = signal(SignalKind::hangup()).ok();
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(ref mut s) = sighup {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -73,6 +120,18 @@ pub fn run() {
         .try_init();
 
     let app_state = Arc::new(AppState::new());
+
+    // Recover any stale frozen processes or paused/disconnected Docker containers left by a prior crash
+    app_state.recover_stale_controls();
+
+    // Install panic hook wrapping previous hook to guarantee reversible controls are restored on panic
+    let panic_state = app_state.clone();
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        panic_state.restore_all_controls();
+        prev_hook(info);
+    }));
+
     let setup_state = app_state.clone();
     let exit_state = app_state.clone();
 
@@ -81,6 +140,7 @@ pub fn run() {
         .setup(move |app| {
             let bg_state = setup_state.clone();
             let gateway_state = setup_state.clone();
+            let signal_state = setup_state.clone();
             let emitter_handle = app.handle().clone();
             let mut rx = setup_state.subscribe_snapshots();
 
@@ -105,8 +165,16 @@ pub fn run() {
             // 3. Start loopback-only HTTP/SSE router
             tauri::async_runtime::spawn(async move {
                 if let Err(err) = start_gateway_server(gateway_state).await {
-                    tracing::error!("AI Monitor local router exited with error: {}", err);
+                    tracing::error!("Lucent local router exited with error: {}", err);
                 }
+            });
+
+            // 4. Listen for termination signals (SIGINT / SIGTERM / SIGHUP) and restore all controls before exit
+            tauri::async_runtime::spawn(async move {
+                wait_for_termination_signal().await;
+                tracing::info!("Lucent received termination signal; restoring active controls");
+                signal_state.shutdown();
+                std::process::exit(0);
             });
 
             Ok(())
@@ -120,9 +188,10 @@ pub fn run() {
             clear_traffic_records,
             control_chain_hop,
             set_burst_fuse_config,
+            probe_docker_connections,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building AI Monitor Tauri application");
+        .expect("error while building Lucent Tauri application");
 
     app.run(move |_app_handle, event| {
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {

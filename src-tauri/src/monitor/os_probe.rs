@@ -1,16 +1,35 @@
+use crate::monitor::cmd_timeout::run_command_with_timeout;
+use crate::monitor::controls::{ControlJournal, StoppedProcessRecord};
 use crate::monitor::docker_probe::{ContainerInfo, DockerProbe, DockerSnapshot};
 use crate::monitor::net_rates::PidNetRate;
 use crate::monitor::providers::{extract_host_from_url, normalize_slug};
 use crate::monitor::{
-    AppGroupNode, ChainHop, ConnectionEdge, EndpointNode, HopKind, NetworkInterfaceStat,
-    PipelineBlock, ProcessNode, ProviderStats, RoutingProvider, TransportVia,
+    now_ms, AppGroupNode, ChainHop, ConnectionEdge, EndpointNode, HopKind, NetworkInterfaceStat,
+    PeerRouteInfo, PipelineBlock, ProcessNode, ProviderStats, RoutingProvider, TransportVia,
 };
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::net::{IpAddr, Ipv4Addr};
-use std::process::Command;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sysinfo::{Networks, ProcessesToUpdate, System};
+
+const PID_LAST_ROUTE_TTL: Duration = Duration::from_secs(300);
+const TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+const CRITICAL_SYSTEM_PROCESS_NAMES: &[&str] = &[
+    "windowserver",
+    "finder",
+    "dock",
+    "loginwindow",
+    "launchd",
+    "systemuiserver",
+    "kernel_task",
+    "coreaudiod",
+    "sshd",
+    "init",
+    "systemd",
+];
 
 const AI_PROCESS_KEYWORDS: &[&str] = &[
     "claude",
@@ -48,9 +67,17 @@ pub struct RawTcpConn {
     pub state: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start_time: u64,
+    pub name: String,
+}
+
 #[derive(Debug, Clone)]
 struct ProcInfo {
     ppid: u32,
+    start_time: u64,
     name: String,
     cmd_summary: String,
     is_stopped_os: bool,
@@ -119,7 +146,7 @@ impl DnsCache {
         if should_spawn {
             let cache = self.inner.clone();
             std::thread::Builder::new()
-                .name("aegis-rdns".to_string())
+                .name("lucent-rdns".to_string())
                 .spawn(move || {
                     let host = reverse_dns_blocking(ip);
                     if let Ok(mut guard) = cache.write() {
@@ -134,11 +161,24 @@ impl DnsCache {
     }
 }
 
+#[derive(Debug, Clone)]
+struct LiveProcCheck {
+    start_time: u64,
+    name: String,
+    exe_path: String,
+    is_stopped_os: bool,
+    #[cfg(unix)]
+    uid: Option<libc::uid_t>,
+}
+
 /// Real-time OS process, TCP socket, and hardware NIC probe (100% ground-truth).
 pub struct OsProbe {
     system: RwLock<System>,
     networks: RwLock<(Networks, Instant)>,
-    stopped_pids: RwLock<HashSet<u32>>,
+    journal: Option<Arc<ControlJournal>>,
+    tracked_identities: RwLock<HashMap<u32, ProcessIdentity>>,
+    stopped_pids: RwLock<HashMap<u32, StoppedProcessRecord>>,
+    pid_last_route: RwLock<HashMap<u32, (PeerRouteInfo, Instant)>>,
     dns_cache: DnsCache,
 }
 
@@ -150,10 +190,17 @@ impl Default for OsProbe {
 
 impl OsProbe {
     pub fn new() -> Self {
+        Self::with_journal(None)
+    }
+
+    pub fn with_journal(journal: Option<Arc<ControlJournal>>) -> Self {
         Self {
             system: RwLock::new(System::new()),
             networks: RwLock::new((Networks::new_with_refreshed_list(), Instant::now())),
-            stopped_pids: RwLock::new(HashSet::new()),
+            journal,
+            tracked_identities: RwLock::new(HashMap::new()),
+            stopped_pids: RwLock::new(HashMap::new()),
+            pid_last_route: RwLock::new(HashMap::new()),
             dns_cache: DnsCache::default(),
         }
     }
@@ -168,9 +215,37 @@ impl OsProbe {
         blocked_targets: &HashSet<String>,
         listen_addr: &str,
     ) -> OsCollectResult {
+        self.collect_with_context(
+            providers,
+            traffic_stats,
+            net_rates,
+            docker_probe,
+            blocked_targets,
+            listen_addr,
+            &HashMap::new(),
+            &[],
+        )
+    }
+
+    /// Collect real AI processes, software groups, multi-hop pipeline blocks, active TCP connections, endpoints, and NIC stats
+    /// using real per-socket `peer_routes` and strict PID-lineage exclusion (`extra_self_pids`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_with_context(
+        &self,
+        providers: &[RoutingProvider],
+        traffic_stats: &HashMap<String, ProviderStats>,
+        net_rates: &HashMap<u32, PidNetRate>,
+        docker_probe: &DockerProbe,
+        blocked_targets: &HashSet<String>,
+        listen_addr: &str,
+        peer_routes: &HashMap<String, PeerRouteInfo>,
+        extra_self_pids: &[u32],
+    ) -> OsCollectResult {
         let self_pid = std::process::id();
-        let proc_map = self.read_os_processes(self_pid);
-        let (raw_conns, listeners) = read_active_tcp_and_listeners(self_pid);
+        let (proc_map, self_lineage) = self.read_os_processes(self_pid, extra_self_pids);
+        let (mut raw_conns, mut listeners) = read_active_tcp_and_listeners(self_pid);
+        raw_conns.retain(|c| !self_lineage.contains(&c.pid));
+        listeners.retain(|_, owner| !self_lineage.contains(&owner.pid));
         let interface_stats = self.collect_interface_stats();
 
         // Collect all loopback destination ports referenced by any host process so Docker probe can link them
@@ -213,14 +288,13 @@ impl OsProbe {
                 && extract_port_from_addr(&conn.remote_addr)
                     .map(|p| docker_snap.host_port_to_container.contains_key(&p))
                     .unwrap_or(false);
-            if is_router_addr(&conn.remote_addr, listen_addr)
+            if (is_router_addr(&conn.remote_addr, listen_addr)
                 || is_known_local_model_port(&conn.remote_addr)
                 || docker_hit
-                || match_provider_for_remote(&conn.remote_addr, &provider_hosts).is_some()
+                || match_provider_for_remote(&conn.remote_addr, &provider_hosts).is_some())
+                && proc_map.contains_key(&conn.pid)
             {
-                if proc_map.contains_key(&conn.pid) {
-                    tracked_pids.insert(conn.pid);
-                }
+                tracked_pids.insert(conn.pid);
             }
         }
 
@@ -296,7 +370,51 @@ impl OsProbe {
             }
         }
 
-        let stopped_set = self
+        // Update tracked_identities allowlist with (pid, start_time, name) and prune exited/recycled PIDs
+        if let Ok(mut guard) = self.tracked_identities.write() {
+            guard.retain(|pid, ident| {
+                proc_map
+                    .get(pid)
+                    .map(|p| p.start_time == ident.start_time)
+                    .unwrap_or(false)
+            });
+            for &pid in &tracked_pids {
+                if let Some(info) = proc_map.get(&pid) {
+                    guard.insert(
+                        pid,
+                        ProcessIdentity {
+                            pid,
+                            start_time: info.start_time,
+                            name: info.name.clone(),
+                        },
+                    );
+                }
+            }
+        }
+
+        // Update per-PID last observed router route (5-minute TTL) from active peer_routes
+        let now = Instant::now();
+        let pid_fallback_routes: HashMap<u32, PeerRouteInfo> =
+            if let Ok(mut guard) = self.pid_last_route.write() {
+                guard.retain(|pid, (_, ts)| {
+                    proc_map.contains_key(pid) && now.duration_since(*ts) <= PID_LAST_ROUTE_TTL
+                });
+                for conn in &raw_conns {
+                    if is_router_addr(&conn.remote_addr, listen_addr) {
+                        if let Some(info) = peer_routes.get(&conn.local_addr) {
+                            guard.insert(conn.pid, (info.clone(), now));
+                        }
+                    }
+                }
+                guard
+                    .iter()
+                    .map(|(&pid, (info, _))| (pid, info.clone()))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+
+        let stopped_map = self
             .stopped_pids
             .read()
             .map(|g| g.clone())
@@ -352,22 +470,32 @@ impl OsProbe {
                 .unwrap_or_else(|| format!("app:pid-{}", conn.pid));
 
             let tun_fake = is_tun_fake_ip(&conn.remote_addr);
-            let resolved_host = if tun_fake || is_router_addr(&conn.remote_addr, listen_addr) {
+            let is_router_conn = is_router_addr(&conn.remote_addr, listen_addr);
+            let resolved_host = if tun_fake || is_router_conn {
                 None
             } else {
                 self.dns_cache.lookup_non_blocking(&conn.remote_addr)
             };
 
-            let (via, target_id, target_label, matched_prov_opt) =
-                if is_router_addr(&conn.remote_addr, listen_addr) {
-                    let (tid, tlabel) = match default_prov {
-                        Some(p) => (p.id.clone(), p.name.clone()),
-                        None => (
+            let (via, target_id, target_label, matched_prov_opt, actual_route_opt) =
+                if is_router_conn {
+                    let route_info = peer_routes
+                        .get(&conn.local_addr)
+                        .or_else(|| pid_fallback_routes.get(&conn.pid));
+                    if let Some(info) = route_info {
+                        let tid = format!("prov:{}", info.provider_slug);
+                        let tlabel = info.provider_name.clone();
+                        let matched = providers.iter().find(|p| p.slug == info.provider_slug);
+                        (TransportVia::Router, tid, tlabel, matched, Some(info))
+                    } else {
+                        (
+                            TransportVia::Router,
                             "router:local".to_string(),
                             format!("Local Router ({})", listen_addr),
-                        ),
-                    };
-                    (TransportVia::Router, tid, tlabel, default_prov)
+                            None,
+                            None,
+                        )
+                    }
                 } else if let Some(matched_prov) =
                     match_provider_for_remote(&conn.remote_addr, &provider_hosts)
                 {
@@ -376,13 +504,14 @@ impl OsProbe {
                         matched_prov.id.clone(),
                         matched_prov.name.clone(),
                         Some(matched_prov),
+                        None,
                     )
                 } else {
                     let tid = format!("host:{}", conn.remote_addr);
                     let tlabel = resolved_host
                         .clone()
                         .unwrap_or_else(|| conn.remote_addr.clone());
-                    (TransportVia::Direct, tid, tlabel, None)
+                    (TransportVia::Direct, tid, tlabel, None, None)
                 };
 
             let counts = proc_conn_counts.entry(conn.pid).or_insert((0, 0, 0));
@@ -410,8 +539,29 @@ impl OsProbe {
                         total_tx_bytes: stats.total_tx_bytes,
                         total_rx_bytes: stats.total_rx_bytes,
                     }
+                } else if let Some(info) = actual_route_opt {
+                    let stats = traffic_stats
+                        .get(&info.provider_slug)
+                        .cloned()
+                        .unwrap_or_default();
+                    EndpointNode {
+                        id: target_id.clone(),
+                        label: info.provider_name.clone(),
+                        subtitle: format!("{} · /p/{}", info.upstream_host, info.provider_slug),
+                        via,
+                        is_configured_provider: true,
+                        provider_slug: Some(info.provider_slug.clone()),
+                        resolved_host: None,
+                        is_tun_fake_ip: false,
+                        active_conn_count: 0,
+                        routed_req_count: stats.routed_req_count,
+                        total_tx_bytes: stats.total_tx_bytes,
+                        total_rx_bytes: stats.total_rx_bytes,
+                    }
                 } else {
-                    let subtitle = if tun_fake {
+                    let subtitle = if is_router_conn {
+                        format!("{} · awaiting request", listen_addr)
+                    } else if tun_fake {
                         "TUN Fake-IP · Direct TCP".to_string()
                     } else if resolved_host.is_some() {
                         conn.remote_addr.clone()
@@ -467,6 +617,10 @@ impl OsProbe {
                     .map(|(id, _)| id.clone())
                     .unwrap_or_else(|| format!("app:pid-{}", pid));
                 let rate = net_rates.get(&pid).copied().unwrap_or_default();
+                let is_tracked_stopped = stopped_map
+                    .get(&pid)
+                    .map(|rec| rec.start_time == info.start_time)
+                    .unwrap_or(false);
                 Some(ProcessNode {
                     pid,
                     ppid: info.ppid,
@@ -476,7 +630,7 @@ impl OsProbe {
                     active_conn_count: total,
                     routed_conn_count: routed,
                     direct_conn_count: direct,
-                    stopped: info.is_stopped_os || stopped_set.contains(&pid),
+                    stopped: info.is_stopped_os || is_tracked_stopped,
                     tx_bytes_per_sec: rate.tx_bytes_per_sec,
                     rx_bytes_per_sec: rate.rx_bytes_per_sec,
                     total_tx_bytes: rate.total_tx_bytes,
@@ -526,6 +680,8 @@ impl OsProbe {
             net_rates,
             listen_addr,
             default_slug,
+            peer_routes,
+            Some(&pid_fallback_routes),
         );
 
         // 9. Add standalone Docker Stack AppGroupNodes for AI containers/Compose stacks not attached to any host app
@@ -614,81 +770,554 @@ impl OsProbe {
         stats
     }
 
-    /// Send real SIGSTOP / SIGCONT to a target OS PID (macOS/Unix).
+    /// Register an arbitrary live PID in `tracked_identities` with its real OS `(pid, start_time, name)`.
+    /// Intended for clean integration tests exercising real process controls without relying on AI keyword names.
+    pub fn register_tracked_pid_for_test(&self, pid: u32) -> Result<(), String> {
+        let target = sysinfo::Pid::from_u32(pid);
+        let identity = {
+            let mut sys = self
+                .system
+                .write()
+                .map_err(|_| "Failed to acquire OS process lock".to_string())?;
+            sys.refresh_processes(ProcessesToUpdate::Some(&[target]));
+            let proc_entry = sys
+                .process(target)
+                .ok_or_else(|| format!("PID {} does not exist", pid))?;
+            ProcessIdentity {
+                pid,
+                start_time: proc_entry.start_time(),
+                name: proc_entry.name().to_string_lossy().to_string(),
+            }
+        };
+
+        if let Ok(mut guard) = self.tracked_identities.write() {
+            guard.insert(pid, identity);
+        }
+        Ok(())
+    }
+
+    /// Send real SIGSTOP / SIGCONT to a validated, tracked OS PID (macOS/Unix), with WAL persistence and `start_time` reuse protection.
     pub fn set_process_stopped(&self, pid: u32, stopped: bool) -> Result<(), String> {
-        if pid == std::process::id() || pid <= 1 {
+        self.set_process_stopped_inner(pid, stopped, false)
+    }
+
+    /// Freeze a validated, tracked OS PID via SIGSTOP as an automatic burst-fuse action (`auto_frozen = true` in WAL).
+    pub fn set_process_stopped_auto(&self, pid: u32) -> Result<(), String> {
+        self.set_process_stopped_inner(pid, true, true)
+    }
+
+    fn inspect_live_process_with_parents(
+        &self,
+        pid: u32,
+    ) -> Result<(Option<LiveProcCheck>, HashMap<u32, u32>), String> {
+        let mut sys = self
+            .system
+            .write()
+            .map_err(|_| "Failed to acquire OS process lock".to_string())?;
+        sys.refresh_processes(ProcessesToUpdate::All);
+
+        let parent_map: HashMap<u32, u32> = sys
+            .processes()
+            .iter()
+            .map(|(p, entry)| (p.as_u32(), entry.parent().map(|pp| pp.as_u32()).unwrap_or(0)))
+            .collect();
+
+        let live = sys.process(sysinfo::Pid::from_u32(pid)).map(|proc_entry| {
+            LiveProcCheck {
+                start_time: proc_entry.start_time(),
+                name: proc_entry.name().to_string_lossy().to_string(),
+                exe_path: proc_entry
+                    .exe()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                is_stopped_os: is_process_stopped_os(pid, proc_entry),
+                #[cfg(unix)]
+                uid: proc_entry.user_id().map(|u| **u),
+            }
+        });
+
+        Ok((live, parent_map))
+    }
+
+    fn set_process_stopped_inner(
+        &self,
+        pid: u32,
+        stopped: bool,
+        auto_frozen: bool,
+    ) -> Result<(), String> {
+        let self_pid = std::process::id();
+        if pid == self_pid || pid <= 1 {
             return Err("Refusing to signal self or system init PID".to_string());
         }
 
-        #[cfg(unix)]
-        {
-            let sig = if stopped { libc::SIGSTOP } else { libc::SIGCONT };
-            // SAFETY: Standard POSIX job-control signal sent to user-selected target PID.
-            let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                return Err(format!("Failed to signal PID {}: {}", pid, err));
+        if stopped {
+            let (live_opt, parent_map) = self.inspect_live_process_with_parents(pid)?;
+            let live = live_opt.ok_or_else(|| format!("Target PID {} does not exist", pid))?;
+
+            let ancestors = collect_ancestor_pids(&parent_map, self_pid);
+            if ancestors.contains(&pid) {
+                return Err(format!("Refusing to stop ancestor PID {} of Lucent", pid));
             }
-            if let Ok(mut guard) = self.stopped_pids.write() {
-                if stopped {
-                    guard.insert(pid);
-                } else {
-                    guard.remove(&pid);
+            let descendants = collect_self_lineage_pids(&parent_map, self_pid, &[]);
+            if descendants.contains(&pid) {
+                return Err(format!(
+                    "Refusing to stop Lucent or descendant PID {}",
+                    pid
+                ));
+            }
+
+            #[cfg(unix)]
+            {
+                // SAFETY: geteuid is always safe to call on Unix.
+                let my_euid = unsafe { libc::geteuid() };
+                match live.uid {
+                    Some(proc_uid) if proc_uid == my_euid => {}
+                    Some(proc_uid) => {
+                        return Err(format!(
+                            "Refusing to stop PID {} owned by UID {} (current UID {})",
+                            pid, proc_uid, my_euid
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "Refusing to stop PID {}: unable to verify process UID",
+                            pid
+                        ));
+                    }
                 }
             }
-            Ok(())
-        }
 
-        #[cfg(not(unix))]
-        {
-            let _ = (pid, stopped);
-            Err("OS process SIGSTOP/SIGCONT is not supported on Windows".to_string())
+            if is_critical_system_process(&live.name, &live.exe_path) {
+                return Err(format!(
+                    "Refusing to stop critical OS/system process '{}' (PID {})",
+                    live.name, pid
+                ));
+            }
+
+            let tracked = self
+                .tracked_identities
+                .read()
+                .ok()
+                .and_then(|g| g.get(&pid).cloned())
+                .ok_or_else(|| {
+                    format!(
+                        "Refusing to stop untracked PID {} (must be an actively monitored process)",
+                        pid
+                    )
+                })?;
+
+            if tracked.start_time != live.start_time {
+                return Err(format!(
+                    "Refusing to stop PID {}: process identity changed (PID reused)",
+                    pid
+                ));
+            }
+
+            #[cfg(unix)]
+            {
+                let record = StoppedProcessRecord {
+                    pid,
+                    start_time: live.start_time,
+                    name: live.name,
+                    auto_frozen,
+                    frozen_at_ms: now_ms(),
+                };
+                if let Some(ref journal) = self.journal {
+                    journal.record_stopped_process(record.clone());
+                }
+                // SAFETY: Standard POSIX job-control signal sent to validated, tracked, same-UID target PID.
+                let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if let Some(ref journal) = self.journal {
+                        journal.remove_stopped_process(pid);
+                    }
+                    return Err(format!("Failed to stop PID {}: {}", pid, err));
+                }
+                if let Ok(mut guard) = self.stopped_pids.write() {
+                    guard.insert(pid, record);
+                }
+                Ok(())
+            }
+
+            #[cfg(not(unix))]
+            {
+                let _ = auto_frozen;
+                Err("OS process SIGSTOP/SIGCONT is not supported on Windows".to_string())
+            }
+        } else {
+            let existing_rec = self
+                .stopped_pids
+                .read()
+                .ok()
+                .and_then(|g| g.get(&pid).cloned());
+
+            if let Some(rec) = existing_rec {
+                let live_start_time = {
+                    let target = sysinfo::Pid::from_u32(pid);
+                    let mut sys = self
+                        .system
+                        .write()
+                        .map_err(|_| "Failed to acquire OS process lock".to_string())?;
+                    sys.refresh_processes(ProcessesToUpdate::Some(&[target]));
+                    sys.process(target).map(|p| p.start_time())
+                };
+
+                if live_start_time != Some(rec.start_time) {
+                    tracing::warn!(
+                        "Skipping SIGCONT for PID {} ('{}'): process exited or PID was recycled (expected start_time {}, live {:?})",
+                        pid,
+                        rec.name,
+                        rec.start_time,
+                        live_start_time
+                    );
+                    if let Ok(mut guard) = self.stopped_pids.write() {
+                        guard.remove(&pid);
+                    }
+                    if let Some(ref journal) = self.journal {
+                        journal.remove_stopped_process(pid);
+                    }
+                    return Ok(());
+                }
+
+                #[cfg(unix)]
+                {
+                    // SAFETY: Standard POSIX job-control signal sent to previously stopped PID with verified start_time.
+                    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+                    if rc != 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() != Some(libc::ESRCH) {
+                            return Err(format!("Failed to resume PID {}: {}", pid, err));
+                        }
+                    }
+                    if let Ok(mut guard) = self.stopped_pids.write() {
+                        guard.remove(&pid);
+                    }
+                    if let Some(ref journal) = self.journal {
+                        journal.remove_stopped_process(pid);
+                    }
+                    Ok(())
+                }
+
+                #[cfg(not(unix))]
+                {
+                    Err("OS process SIGSTOP/SIGCONT is not supported on Windows".to_string())
+                }
+            } else {
+                // PID is not in stopped_pids: only allow SIGCONT if tracked with matching start_time,
+                // passes lineage/UID/non-system checks, AND is currently in OS ProcessStatus::Stop.
+                let (live_opt, parent_map) = self.inspect_live_process_with_parents(pid)?;
+                let live =
+                    live_opt.ok_or_else(|| format!("Target PID {} does not exist", pid))?;
+
+                let ancestors = collect_ancestor_pids(&parent_map, self_pid);
+                if ancestors.contains(&pid) {
+                    return Err(format!("Refusing to signal ancestor PID {} of Lucent", pid));
+                }
+                let descendants = collect_self_lineage_pids(&parent_map, self_pid, &[]);
+                if descendants.contains(&pid) {
+                    return Err(format!(
+                        "Refusing to signal Lucent or descendant PID {}",
+                        pid
+                    ));
+                }
+
+                #[cfg(unix)]
+                {
+                    // SAFETY: geteuid is always safe to call on Unix.
+                    let my_euid = unsafe { libc::geteuid() };
+                    match live.uid {
+                        Some(proc_uid) if proc_uid == my_euid => {}
+                        Some(proc_uid) => {
+                            return Err(format!(
+                                "Refusing to resume PID {} owned by UID {} (current UID {})",
+                                pid, proc_uid, my_euid
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "Refusing to resume PID {}: unable to verify process UID",
+                                pid
+                            ));
+                        }
+                    }
+                }
+
+                if is_critical_system_process(&live.name, &live.exe_path) {
+                    return Err(format!(
+                        "Refusing to resume critical OS/system process '{}' (PID {})",
+                        live.name, pid
+                    ));
+                }
+
+                let tracked = self
+                    .tracked_identities
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&pid).cloned())
+                    .ok_or_else(|| {
+                        format!(
+                            "Refusing to resume untracked PID {} (not stopped by Lucent)",
+                            pid
+                        )
+                    })?;
+
+                if tracked.start_time != live.start_time {
+                    return Err(format!(
+                        "Refusing to resume PID {}: process identity changed (PID reused)",
+                        pid
+                    ));
+                }
+
+                if !live.is_stopped_os {
+                    return Err(format!(
+                        "Refusing to resume PID {}: process is not currently stopped",
+                        pid
+                    ));
+                }
+
+                #[cfg(unix)]
+                {
+                    // SAFETY: Standard POSIX job-control signal sent to validated, tracked, stopped target PID.
+                    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+                    if rc != 0 {
+                        let err = std::io::Error::last_os_error();
+                        return Err(format!("Failed to resume PID {}: {}", pid, err));
+                    }
+                    if let Some(ref journal) = self.journal {
+                        journal.remove_stopped_process(pid);
+                    }
+                    Ok(())
+                }
+
+                #[cfg(not(unix))]
+                {
+                    Err("OS process SIGSTOP/SIGCONT is not supported on Windows".to_string())
+                }
+            }
         }
     }
 
-    fn read_os_processes(&self, self_pid: u32) -> HashMap<u32, ProcInfo> {
+    /// Drain all currently stopped processes tracked by this instance, verifying `start_time` match before sending `SIGCONT`,
+    /// and removing each entry from the WAL journal.
+    pub fn restore_all_stopped_processes(&self) {
+        let records: Vec<StoppedProcessRecord> = if let Ok(mut guard) = self.stopped_pids.write() {
+            guard.drain().map(|(_, rec)| rec).collect()
+        } else {
+            return;
+        };
+        if records.is_empty() {
+            return;
+        }
+
+        let self_pid = std::process::id();
+        let pids: Vec<sysinfo::Pid> = records
+            .iter()
+            .map(|r| sysinfo::Pid::from_u32(r.pid))
+            .collect();
+        let live_start_times: HashMap<u32, u64> = if let Ok(mut sys) = self.system.write() {
+            sys.refresh_processes(ProcessesToUpdate::Some(&pids));
+            records
+                .iter()
+                .filter_map(|r| {
+                    sys.process(sysinfo::Pid::from_u32(r.pid))
+                        .map(|p| (r.pid, p.start_time()))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        for rec in records {
+            if rec.pid > 1 && rec.pid != self_pid {
+                let live_st = live_start_times.get(&rec.pid).copied();
+                if live_st == Some(rec.start_time) {
+                    #[cfg(unix)]
+                    {
+                        // SAFETY: Verified live PID + start_time match for process stopped by Lucent.
+                        let rc = unsafe { libc::kill(rec.pid as libc::pid_t, libc::SIGCONT) };
+                        if rc == 0 {
+                            tracing::info!(
+                                "Restored stopped PID {} ('{}') on shutdown",
+                                rec.pid,
+                                rec.name
+                            );
+                        } else {
+                            let err = std::io::Error::last_os_error();
+                            tracing::warn!(
+                                "Failed to restore stopped PID {} ('{}'): {}",
+                                rec.pid,
+                                rec.name,
+                                err
+                            );
+                        }
+                    }
+                } else {
+                    tracing::info!(
+                        "Skipped restoring PID {} ('{}'): exited or PID recycled (expected start_time {}, live {:?})",
+                        rec.pid,
+                        rec.name,
+                        rec.start_time,
+                        live_st
+                    );
+                }
+            }
+
+            if let Some(ref journal) = self.journal {
+                journal.remove_stopped_process(rec.pid);
+            }
+        }
+    }
+
+    /// Crash-recovery on startup: resume persisted stopped processes ONLY if the live PID still exists
+    /// with an exact `start_time` match (and passes same-UID & non-system checks).
+    pub fn recover_from_records(&self, records: &[StoppedProcessRecord]) {
+        if records.is_empty() {
+            return;
+        }
+
+        let self_pid = std::process::id();
+        let pids: Vec<sysinfo::Pid> = records
+            .iter()
+            .map(|r| sysinfo::Pid::from_u32(r.pid))
+            .collect();
+
+        let live_map: HashMap<u32, LiveProcCheck> = if let Ok(mut sys) = self.system.write() {
+            sys.refresh_processes(ProcessesToUpdate::Some(&pids));
+            records
+                .iter()
+                .filter_map(|r| {
+                    sys.process(sysinfo::Pid::from_u32(r.pid)).map(|p| {
+                        (
+                            r.pid,
+                            LiveProcCheck {
+                                start_time: p.start_time(),
+                                name: p.name().to_string_lossy().to_string(),
+                                exe_path: p
+                                    .exe()
+                                    .map(|e| e.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
+                                is_stopped_os: is_process_stopped_os(r.pid, p),
+                                #[cfg(unix)]
+                                uid: p.user_id().map(|u| **u),
+                            },
+                        )
+                    })
+                })
+                .collect()
+        } else {
+            return;
+        };
+
+        #[cfg(unix)]
+        let my_euid = unsafe { libc::geteuid() };
+
+        for rec in records {
+            if rec.pid <= 1 || rec.pid == self_pid {
+                tracing::warn!(
+                    "Skipping invalid WAL recovery PID {} ('{}')",
+                    rec.pid,
+                    rec.name
+                );
+                continue;
+            }
+            let Some(live) = live_map.get(&rec.pid) else {
+                tracing::info!(
+                    "Skipping WAL recovery for PID {} ('{}'): process no longer exists",
+                    rec.pid,
+                    rec.name
+                );
+                continue;
+            };
+            if live.start_time != rec.start_time {
+                tracing::info!(
+                    "Skipping WAL recovery for PID {} ('{}'): start_time mismatch (WAL {}, live {})",
+                    rec.pid,
+                    rec.name,
+                    rec.start_time,
+                    live.start_time
+                );
+                continue;
+            }
+            if is_critical_system_process(&live.name, &live.exe_path) {
+                tracing::warn!(
+                    "Skipping WAL recovery for critical system process '{}' (PID {})",
+                    live.name,
+                    rec.pid
+                );
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                if live.uid != Some(my_euid) {
+                    tracing::warn!(
+                        "Skipping WAL recovery for PID {} ('{}'): UID mismatch ({:?} != {})",
+                        rec.pid,
+                        rec.name,
+                        live.uid,
+                        my_euid
+                    );
+                    continue;
+                }
+                // SAFETY: Verified live PID + exact start_time + same UID from persisted WAL record.
+                let rc = unsafe { libc::kill(rec.pid as libc::pid_t, libc::SIGCONT) };
+                if rc == 0 {
+                    tracing::info!(
+                        "Recovered stopped PID {} ('{}') from stale WAL",
+                        rec.pid,
+                        rec.name
+                    );
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    tracing::warn!(
+                        "Failed WAL recovery SIGCONT for PID {} ('{}'): {}",
+                        rec.pid,
+                        rec.name,
+                        err
+                    );
+                }
+            }
+        }
+    }
+
+    fn read_os_processes(
+        &self,
+        self_pid: u32,
+        extra_self_pids: &[u32],
+    ) -> (HashMap<u32, ProcInfo>, HashSet<u32>) {
         let mut map = HashMap::new();
         let Ok(mut sys) = self.system.write() else {
-            return map;
+            let fallback = collect_self_lineage_pids(&HashMap::new(), self_pid, extra_self_pids);
+            return (map, fallback);
         };
         sys.refresh_processes(ProcessesToUpdate::All);
 
+        let parent_map: HashMap<u32, u32> = sys
+            .processes()
+            .iter()
+            .map(|(pid, p)| (pid.as_u32(), p.parent().map(|pp| pp.as_u32()).unwrap_or(0)))
+            .collect();
+        let self_lineage = collect_self_lineage_pids(&parent_map, self_pid, extra_self_pids);
+
         for (pid, proc_entry) in sys.processes() {
             let pid_u32 = pid.as_u32();
-            if pid_u32 == self_pid {
-                continue;
-            }
-            let name = proc_entry.name().to_string_lossy().to_string();
-            let lower_name = name.to_lowercase();
-            if lower_name == "lsof"
-                || lower_name == "netstat"
-                || lower_name == "cursoruiviewservice"
-                || lower_name.contains("lucent")
-                || lower_name.contains("crashpad")
-                || lower_name.contains("crash_handler")
-                || lower_name.contains("launcher")
-            {
-                continue;
-            }
-
             let exe_path = proc_entry
                 .exe()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if exe_path.starts_with("/System/Library/") {
+            if should_exclude_process(pid_u32, &exe_path, &self_lineage) {
                 continue;
             }
 
+            let name = proc_entry.name().to_string_lossy().to_string();
             let ppid = proc_entry.parent().map(|p| p.as_u32()).unwrap_or(0);
+            let start_time = proc_entry.start_time();
             let cmd_joined = proc_entry
                 .cmd()
                 .iter()
                 .map(|s| s.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join(" ");
-            if cmd_joined.starts_with("/System/Library/") {
-                continue;
-            }
             let cmd_summary = if cmd_joined.is_empty() {
                 if exe_path.is_empty() {
                     name.clone()
@@ -699,7 +1328,7 @@ impl OsProbe {
                 truncate_str(&cmd_joined, 120)
             };
 
-            let is_stopped_os = matches!(proc_entry.status(), sysinfo::ProcessStatus::Stop);
+            let is_stopped_os = is_process_stopped_os(pid_u32, proc_entry);
             let cpu_usage_pct = (proc_entry.cpu_usage() * 10.0).round() / 10.0;
             let memory_mb =
                 ((proc_entry.memory() as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
@@ -708,6 +1337,7 @@ impl OsProbe {
                 pid_u32,
                 ProcInfo {
                     ppid,
+                    start_time,
                     name,
                     cmd_summary,
                     is_stopped_os,
@@ -717,8 +1347,111 @@ impl OsProbe {
             );
         }
 
-        map
+        (map, self_lineage)
     }
+}
+
+/// Pure, cycle-safe PID-lineage collector: returns `self_pid`, every non-zero `extra_self_pids` entry,
+/// and every descendant PID whose parent chain in `parent_map` reaches any of them.
+pub fn collect_self_lineage_pids(
+    parent_map: &HashMap<u32, u32>,
+    self_pid: u32,
+    extra_self_pids: &[u32],
+) -> HashSet<u32> {
+    let mut lineage = HashSet::new();
+    if self_pid > 0 {
+        lineage.insert(self_pid);
+    }
+    for &pid in extra_self_pids {
+        if pid > 0 {
+            lineage.insert(pid);
+        }
+    }
+
+    let mut not_in_lineage = HashSet::new();
+    for &pid in parent_map.keys() {
+        if lineage.contains(&pid) || not_in_lineage.contains(&pid) {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = pid;
+        let mut reaches_self = false;
+
+        while cur > 0 && seen.insert(cur) {
+            if lineage.contains(&cur) {
+                reaches_self = true;
+                break;
+            }
+            if not_in_lineage.contains(&cur) {
+                break;
+            }
+            path.push(cur);
+            match parent_map.get(&cur) {
+                Some(&ppid) if ppid != cur => cur = ppid,
+                _ => break,
+            }
+        }
+
+        if reaches_self {
+            lineage.extend(path);
+        } else {
+            not_in_lineage.extend(path);
+        }
+    }
+
+    lineage
+}
+
+/// Pure process exclusion predicate: excludes ONLY Lucent's verified PID lineage and SIP-protected `/System/Library/` executables.
+/// Never excludes by spoofable process names.
+pub fn should_exclude_process(pid: u32, exe_path: &str, self_lineage: &HashSet<u32>) -> bool {
+    self_lineage.contains(&pid) || exe_path.starts_with("/System/Library/")
+}
+
+fn collect_ancestor_pids(parent_map: &HashMap<u32, u32>, start_pid: u32) -> HashSet<u32> {
+    let mut ancestors = HashSet::new();
+    let mut cur = start_pid;
+    while let Some(&ppid) = parent_map.get(&cur) {
+        if ppid == 0 || ppid == cur || !ancestors.insert(ppid) {
+            break;
+        }
+        cur = ppid;
+    }
+    ancestors
+}
+
+fn is_critical_system_process(name: &str, exe_path: &str) -> bool {
+    if exe_path.starts_with("/System/Library/") {
+        return true;
+    }
+    let lower = name.to_lowercase();
+    CRITICAL_SYSTEM_PROCESS_NAMES.iter().any(|&c| lower == c)
+}
+
+fn is_process_stopped_os(pid: u32, proc_entry: &sysinfo::Process) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // Query live kernel `pbi_status` directly on macOS because sysinfo 0.31 does not refresh
+        // `process_status` during `update_process` and `PROC_PIDTHREADINFO` reports `Waiting` for stopped sleeping threads.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: Standard macOS libproc syscall reading kernel proc_bsdinfo into stack struct.
+        let rc = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+                size,
+            )
+        };
+        if rc == size {
+            return info.pbi_status == libc::SSTOP;
+        }
+    }
+    let _ = pid;
+    matches!(proc_entry.status(), sysinfo::ProcessStatus::Stop)
 }
 
 /// Map a process name / cmdline to its canonical software group `(id, display_name)`.
@@ -887,6 +1620,7 @@ fn build_app_groups(
                 pipeline_blocks: Vec::new(),
                 burst_tx_bytes_10s: 0,
                 burst_alert: false,
+                auto_resume_remaining_secs: None,
             }
         })
         .collect();
@@ -1020,10 +1754,7 @@ fn is_internal_ephemeral_loopback(local_addr: &str, remote_addr: &str, listen_ad
     if !(is_loopback_addr(local_addr) && is_loopback_addr(remote_addr)) {
         return false;
     }
-    if is_router_addr(remote_addr, listen_addr)
-        || remote_addr.ends_with(":3425")
-        || is_known_local_model_port(remote_addr)
-    {
+    if is_router_addr(remote_addr, listen_addr) || is_known_local_model_port(remote_addr) {
         return false;
     }
     true
@@ -1066,7 +1797,92 @@ pub fn extract_port_from_addr(addr: &str) -> Option<u16> {
     port_str.parse::<u16>().ok()
 }
 
-/// Pure deterministic multi-hop host + Docker pipeline stitcher (unit-testable).
+fn is_route_blocked(info: &PeerRouteInfo, blocked_targets: &HashSet<String>) -> bool {
+    let slug_lower = info.provider_slug.to_lowercase();
+    let host_lower = info.upstream_host.to_lowercase();
+    let host_no_port = host_lower.split(':').next().unwrap_or(&host_lower);
+    blocked_targets.contains(&slug_lower)
+        || (!host_lower.is_empty() && blocked_targets.contains(&host_lower))
+        || (!host_no_port.is_empty() && blocked_targets.contains(host_no_port))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_local_router_hops(
+    conn: &RawTcpConn,
+    rate: PidNetRate,
+    listen_addr: &str,
+    listen_port: u16,
+    blocked_targets: &HashSet<String>,
+    peer_routes: &HashMap<String, PeerRouteInfo>,
+    pid_fallback_routes: Option<&HashMap<u32, PeerRouteInfo>>,
+    hops: &mut Vec<ChainHop>,
+    summary_chain: &mut Vec<String>,
+    final_target: &mut String,
+) {
+    let route_info = peer_routes
+        .get(&conn.local_addr)
+        .or_else(|| pid_fallback_routes.and_then(|m| m.get(&conn.pid)));
+
+    if let Some(info) = route_info {
+        let is_blocked = is_route_blocked(info, blocked_targets);
+        hops.push(ChainHop {
+            id: format!("router:{}:{}", listen_port, info.provider_slug),
+            kind: HopKind::LocalRouter,
+            label: format!("Local Router (:{})", listen_port),
+            detail: format!("{} · /p/{}", listen_addr, info.provider_slug),
+            pid: None,
+            container_id: None,
+            container_network: None,
+            listen_port: Some(listen_port),
+            tx_bytes_per_sec: rate.tx_bytes_per_sec,
+            rx_bytes_per_sec: rate.rx_bytes_per_sec,
+            blocked_or_paused: is_blocked,
+            network_disconnected: false,
+            probe_env_hint: None,
+            router_target: Some(info.provider_slug.clone()),
+        });
+        hops.push(ChainHop {
+            id: format!("prov:{}", info.provider_slug),
+            kind: HopKind::RemoteEndpoint,
+            label: info.provider_name.clone(),
+            detail: info.upstream_host.clone(),
+            pid: None,
+            container_id: None,
+            container_network: None,
+            listen_port: extract_port_from_addr(&info.upstream_host),
+            tx_bytes_per_sec: 0,
+            rx_bytes_per_sec: 0,
+            blocked_or_paused: is_blocked,
+            network_disconnected: false,
+            probe_env_hint: None,
+            router_target: Some(info.provider_slug.clone()),
+        });
+        summary_chain.push(format!("Router :{}", listen_port));
+        summary_chain.push(info.provider_name.clone());
+        *final_target = format!("{} ({})", info.provider_name, info.provider_slug);
+    } else {
+        hops.push(ChainHop {
+            id: format!("router:{}", listen_port),
+            kind: HopKind::LocalRouter,
+            label: format!("Local Router (:{})", listen_port),
+            detail: format!("{} · awaiting request", listen_addr),
+            pid: None,
+            container_id: None,
+            container_network: None,
+            listen_port: Some(listen_port),
+            tx_bytes_per_sec: rate.tx_bytes_per_sec,
+            rx_bytes_per_sec: rate.rx_bytes_per_sec,
+            blocked_or_paused: false,
+            network_disconnected: false,
+            probe_env_hint: None,
+            router_target: None,
+        });
+        summary_chain.push(format!("Router :{}", listen_port));
+        *final_target = format!("Local Router :{}", listen_port);
+    }
+}
+
+/// Pure deterministic multi-hop host + Docker pipeline stitcher (backward-compatible wrapper).
 /// Stitches `HostProcess -> LocalRelay / LocalRouter / DockerContainer (incl. inter-container) -> RemoteEndpoint`,
 /// strictly excluding same-PID internal loopback IPC (`owner.pid == cur_pid`).
 #[allow(clippy::too_many_arguments)]
@@ -1083,6 +1899,45 @@ pub fn stitch_pipeline_from_pid(
     net_rates: &HashMap<u32, PidNetRate>,
     listen_addr: &str,
     default_slug: &str,
+    attached_containers_out: &mut HashSet<String>,
+) -> Vec<PipelineBlock> {
+    stitch_pipeline_from_pid_with_routes(
+        app_group_id,
+        start_pid,
+        start_name,
+        start_stopped,
+        raw_conns,
+        listeners,
+        docker_snap,
+        disconnected_containers,
+        blocked_targets,
+        net_rates,
+        listen_addr,
+        default_slug,
+        &HashMap::new(),
+        None,
+        attached_containers_out,
+    )
+}
+
+/// Pure deterministic multi-hop host + Docker pipeline stitcher using actual per-socket `peer_routes`
+/// (with optional per-PID fallback routes) so LocalRouter hops point to the real observed provider slug.
+#[allow(clippy::too_many_arguments)]
+pub fn stitch_pipeline_from_pid_with_routes(
+    app_group_id: &str,
+    start_pid: u32,
+    start_name: &str,
+    start_stopped: bool,
+    raw_conns: &[RawTcpConn],
+    listeners: &HashMap<u16, ListenerOwner>,
+    docker_snap: &DockerSnapshot,
+    disconnected_containers: &HashSet<String>,
+    blocked_targets: &HashSet<String>,
+    net_rates: &HashMap<u32, PidNetRate>,
+    listen_addr: &str,
+    default_slug: &str,
+    peer_routes: &HashMap<String, PeerRouteInfo>,
+    pid_fallback_routes: Option<&HashMap<u32, PeerRouteInfo>>,
     attached_containers_out: &mut HashSet<String>,
 ) -> Vec<PipelineBlock> {
     let listen_port = extract_port_from_addr(listen_addr).unwrap_or(3425);
@@ -1104,6 +1959,7 @@ pub fn stitch_pipeline_from_pid(
         blocked_or_paused: start_stopped,
         network_disconnected: false,
         probe_env_hint: None,
+        router_target: None,
     };
 
     // Inspect outbound loopback connections from start_pid that hit LocalRouter, Docker port, or cross-PID LocalRelay
@@ -1123,24 +1979,18 @@ pub fn stitch_pipeline_from_pid(
         let mut visited_containers: HashSet<String> = HashSet::new();
 
         if is_router_addr(&conn.remote_addr, listen_addr) {
-            let is_blocked = blocked_targets.contains(default_slug);
-            hops.push(ChainHop {
-                id: format!("router:{}", listen_port),
-                kind: HopKind::LocalRouter,
-                label: format!("Local Router (:{}", listen_port) + ")",
-                detail: format!("{} · /p/{}", listen_addr, default_slug),
-                pid: None,
-                container_id: None,
-                container_network: None,
-                listen_port: Some(listen_port),
-                tx_bytes_per_sec: start_rate.tx_bytes_per_sec,
-                rx_bytes_per_sec: start_rate.rx_bytes_per_sec,
-                blocked_or_paused: is_blocked,
-                network_disconnected: false,
-                probe_env_hint: None,
-            });
-            summary_chain.push(format!("Router :{}", listen_port));
-            final_target = format!("Provider: {}", default_slug);
+            append_local_router_hops(
+                conn,
+                start_rate,
+                listen_addr,
+                listen_port,
+                blocked_targets,
+                peer_routes,
+                pid_fallback_routes,
+                &mut hops,
+                &mut summary_chain,
+                &mut final_target,
+            );
         } else if let Some(cid) = docker_snap.host_port_to_container.get(&dest_port) {
             has_docker_hop = true;
             append_docker_hops(
@@ -1173,6 +2023,8 @@ pub fn stitch_pipeline_from_pid(
                 listen_addr,
                 listen_port,
                 default_slug,
+                peer_routes,
+                pid_fallback_routes,
                 &mut visited_pids,
                 &mut visited_containers,
                 attached_containers_out,
@@ -1220,6 +2072,8 @@ fn walk_host_relay_hops(
     listen_addr: &str,
     listen_port: u16,
     default_slug: &str,
+    peer_routes: &HashMap<String, PeerRouteInfo>,
+    pid_fallback_routes: Option<&HashMap<u32, PeerRouteInfo>>,
     visited_pids: &mut HashSet<u32>,
     visited_containers: &mut HashSet<String>,
     attached_containers_out: &mut HashSet<String>,
@@ -1251,6 +2105,7 @@ fn walk_host_relay_hops(
             "export OPENAI_BASE_URL=http://{}/p/{}/v1",
             listen_addr, default_slug
         )),
+        router_target: None,
     });
     summary_chain.push(format!("{} :{}", owner.proc_name, owner.port));
     *final_target = format!("{} :{}", owner.proc_name, owner.port);
@@ -1259,6 +2114,22 @@ fn walk_host_relay_hops(
     let mut followed_any = false;
     for down in raw_conns.iter().filter(|c| c.pid == owner.pid) {
         if is_loopback_addr(&down.remote_addr) {
+            if is_router_addr(&down.remote_addr, listen_addr) {
+                append_local_router_hops(
+                    down,
+                    rate,
+                    listen_addr,
+                    listen_port,
+                    blocked_targets,
+                    peer_routes,
+                    pid_fallback_routes,
+                    hops,
+                    summary_chain,
+                    final_target,
+                );
+                followed_any = true;
+                break;
+            }
             if let Some(next_port) = extract_port_from_addr(&down.remote_addr) {
                 if let Some(cid) = docker_snap.host_port_to_container.get(&next_port) {
                     *has_docker_hop = true;
@@ -1291,6 +2162,8 @@ fn walk_host_relay_hops(
                             listen_addr,
                             listen_port,
                             default_slug,
+                            peer_routes,
+                            pid_fallback_routes,
                             visited_pids,
                             visited_containers,
                             attached_containers_out,
@@ -1339,6 +2212,7 @@ fn walk_host_relay_hops(
                 blocked_or_paused: is_blocked,
                 network_disconnected: false,
                 probe_env_hint: None,
+                router_target: Some(ext.remote_addr.clone()),
             });
             *final_target = ext.remote_addr.clone();
         }
@@ -1397,6 +2271,7 @@ fn append_docker_hops(
             "-e OPENAI_BASE_URL=http://host.docker.internal:{}/p/{}/v1",
             listen_port, default_slug
         )),
+        router_target: None,
     });
     summary_chain.push(format!("Docker: {}", c.name));
     *final_target = format!("Docker: {}", c.name);
@@ -1449,6 +2324,7 @@ fn append_docker_hops(
                 blocked_or_paused: is_blocked,
                 network_disconnected: false,
                 probe_env_hint: None,
+                router_target: Some(remote_addr.clone()),
             });
             *final_target = remote_addr;
         }
@@ -1467,6 +2343,8 @@ fn attach_pipeline_blocks_to_groups(
     net_rates: &HashMap<u32, PidNetRate>,
     listen_addr: &str,
     default_slug: &str,
+    peer_routes: &HashMap<String, PeerRouteInfo>,
+    pid_fallback_routes: Option<&HashMap<u32, PeerRouteInfo>>,
 ) -> HashSet<String> {
     let proc_by_pid: HashMap<u32, &ProcessNode> = processes.iter().map(|p| (p.pid, p)).collect();
     let mut attached_containers = HashSet::new();
@@ -1477,7 +2355,7 @@ fn attach_pipeline_blocks_to_groups(
             let Some(pnode) = proc_by_pid.get(&pid) else {
                 continue;
             };
-            let stitched = stitch_pipeline_from_pid(
+            let stitched = stitch_pipeline_from_pid_with_routes(
                 &group.id,
                 pid,
                 &pnode.name,
@@ -1490,6 +2368,8 @@ fn attach_pipeline_blocks_to_groups(
                 net_rates,
                 listen_addr,
                 default_slug,
+                peer_routes,
+                pid_fallback_routes,
                 &mut attached_containers,
             );
             group_blocks.extend(stitched);
@@ -1633,6 +2513,7 @@ pub fn build_standalone_docker_groups(
             pipeline_blocks: blocks,
             burst_tx_bytes_10s: 0,
             burst_alert: false,
+            auto_resume_remaining_secs: None,
         });
     }
 
@@ -1641,12 +2522,17 @@ pub fn build_standalone_docker_groups(
 
 #[cfg(target_os = "macos")]
 fn read_active_tcp_and_listeners(self_pid: u32) -> (Vec<RawTcpConn>, HashMap<u16, ListenerOwner>) {
-    let output = match Command::new("lsof")
-        .args(["-iTCP", "-n", "-P", "+c", "0"])
-        .output()
-    {
+    let output = match run_command_with_timeout(
+        OsStr::new("lsof"),
+        &["-iTCP", "-n", "-P", "+c", "0"],
+        TCP_PROBE_TIMEOUT,
+    ) {
         Ok(out) if out.status.success() => out,
-        _ => return (Vec::new(), HashMap::new()),
+        Ok(_) => return (Vec::new(), HashMap::new()),
+        Err(err) => {
+            tracing::warn!("lsof TCP probe failed: {}", err);
+            return (Vec::new(), HashMap::new());
+        }
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1655,9 +2541,17 @@ fn read_active_tcp_and_listeners(self_pid: u32) -> (Vec<RawTcpConn>, HashMap<u16
 
 #[cfg(target_os = "windows")]
 fn read_active_tcp_and_listeners(self_pid: u32) -> (Vec<RawTcpConn>, HashMap<u16, ListenerOwner>) {
-    let output = match Command::new("netstat").args(["-ano", "-p", "tcp"]).output() {
+    let output = match run_command_with_timeout(
+        OsStr::new("netstat"),
+        &["-ano", "-p", "tcp"],
+        TCP_PROBE_TIMEOUT,
+    ) {
         Ok(out) if out.status.success() => out,
-        _ => return (Vec::new(), HashMap::new()),
+        Ok(_) => return (Vec::new(), HashMap::new()),
+        Err(err) => {
+            tracing::warn!("netstat TCP probe failed: {}", err);
+            return (Vec::new(), HashMap::new());
+        }
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_netstat_tcp_with_listeners(&stdout, self_pid)
@@ -1665,12 +2559,17 @@ fn read_active_tcp_and_listeners(self_pid: u32) -> (Vec<RawTcpConn>, HashMap<u16
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn read_active_tcp_and_listeners(self_pid: u32) -> (Vec<RawTcpConn>, HashMap<u16, ListenerOwner>) {
-    let output = match Command::new("lsof")
-        .args(["-iTCP", "-n", "-P", "+c", "0"])
-        .output()
-    {
+    let output = match run_command_with_timeout(
+        OsStr::new("lsof"),
+        &["-iTCP", "-n", "-P", "+c", "0"],
+        TCP_PROBE_TIMEOUT,
+    ) {
         Ok(out) if out.status.success() => out,
-        _ => return (Vec::new(), HashMap::new()),
+        Ok(_) => return (Vec::new(), HashMap::new()),
+        Err(err) => {
+            tracing::warn!("lsof TCP probe failed: {}", err);
+            return (Vec::new(), HashMap::new());
+        }
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_lsof_tcp_with_listeners(&stdout, self_pid)
@@ -1801,3 +2700,337 @@ fn parse_netstat_tcp_with_listeners(
 // Keep unused import warning clean on non-unix targets
 #[allow(dead_code)]
 const _IPV4_CHECK: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_collect_self_lineage_and_should_exclude_no_name_backdoor() {
+        let mut parent_map = HashMap::new();
+        parent_map.insert(100, 1); // self
+        parent_map.insert(101, 100); // direct child of self
+        parent_map.insert(102, 101); // grandchild of self
+        parent_map.insert(200, 1); // extra self pid (e.g. sidecar)
+        parent_map.insert(201, 200); // child of extra self pid
+        parent_map.insert(300, 1); // unrelated malicious process named lucent-helper
+        parent_map.insert(301, 300); // child of unrelated process
+        // Cycle in parent_map must not hang
+        parent_map.insert(400, 401);
+        parent_map.insert(401, 400);
+
+        let lineage = collect_self_lineage_pids(&parent_map, 100, &[200, 0]);
+        assert!(lineage.contains(&100));
+        assert!(lineage.contains(&101));
+        assert!(lineage.contains(&102));
+        assert!(lineage.contains(&200));
+        assert!(lineage.contains(&201));
+        assert!(!lineage.contains(&0));
+        assert!(!lineage.contains(&1));
+        assert!(!lineage.contains(&300));
+        assert!(!lineage.contains(&301));
+        assert!(!lineage.contains(&400));
+        assert!(!lineage.contains(&401));
+
+        // Self & descendants ARE excluded
+        assert!(should_exclude_process(100, "/Applications/Lucent.app/lucent", &lineage));
+        assert!(should_exclude_process(101, "/usr/sbin/lsof", &lineage));
+        assert!(should_exclude_process(102, "/usr/bin/nettop", &lineage));
+        assert!(should_exclude_process(201, "/usr/bin/script", &lineage));
+
+        // SIP /System/Library/ executables ARE excluded (e.g. CursorUIViewService)
+        assert!(should_exclude_process(
+            555,
+            "/System/Library/Frameworks/ApplicationServices.framework/CursorUIViewService",
+            &lineage
+        ));
+
+        // Unrelated processes named lucent-helper / UpdateLauncher / lsof MUST NOT be excluded!
+        assert!(!should_exclude_process(300, "/tmp/lucent-helper", &lineage));
+        assert!(!should_exclude_process(301, "/Users/alice/UpdateLauncher", &lineage));
+        assert!(!should_exclude_process(302, "/usr/local/bin/crashpad_handler", &lineage));
+        assert!(!should_exclude_process(303, "", &lineage));
+    }
+
+    #[test]
+    fn test_ephemeral_loopback_respects_dynamic_listen_addr_not_hardcoded_3425() {
+        // When router listens on :3426, :3425 is just an arbitrary loopback port (ephemeral)
+        assert!(is_internal_ephemeral_loopback(
+            "127.0.0.1:51000",
+            "127.0.0.1:3425",
+            "127.0.0.1:3426"
+        ));
+        // Actual router address (:3426) is NOT filtered out
+        assert!(!is_internal_ephemeral_loopback(
+            "127.0.0.1:51000",
+            "127.0.0.1:3426",
+            "127.0.0.1:3426"
+        ));
+        // Known local model ports remain visible
+        assert!(!is_internal_ephemeral_loopback(
+            "127.0.0.1:51000",
+            "127.0.0.1:11434",
+            "127.0.0.1:3426"
+        ));
+    }
+
+    #[test]
+    fn test_stitch_pipeline_with_actual_peer_routes_and_awaiting_request() {
+        let raw_conns = vec![
+            RawTcpConn {
+                pid: 100,
+                local_addr: "127.0.0.1:54001".to_string(),
+                remote_addr: "127.0.0.1:3425".to_string(),
+                state: "ESTABLISHED".to_string(),
+            },
+            RawTcpConn {
+                pid: 100,
+                local_addr: "127.0.0.1:54002".to_string(),
+                remote_addr: "127.0.0.1:3425".to_string(),
+                state: "ESTABLISHED".to_string(),
+            },
+        ];
+
+        let mut peer_routes = HashMap::new();
+        peer_routes.insert(
+            "127.0.0.1:54001".to_string(),
+            PeerRouteInfo {
+                provider_slug: "anthropic".to_string(),
+                provider_name: "Anthropic Official".to_string(),
+                upstream_host: "api.anthropic.com".to_string(),
+            },
+        );
+
+        let blocked = HashSet::from(["anthropic".to_string()]);
+        let mut attached = HashSet::new();
+        let blocks = stitch_pipeline_from_pid_with_routes(
+            "app:claude",
+            100,
+            "Claude",
+            false,
+            &raw_conns,
+            &HashMap::new(),
+            &DockerSnapshot::default(),
+            &HashSet::new(),
+            &blocked,
+            &HashMap::new(),
+            "127.0.0.1:3425",
+            "deepseek", // default_slug must NOT be fabricated!
+            &peer_routes,
+            None,
+            &mut attached,
+        );
+
+        assert_eq!(blocks.len(), 2);
+
+        // Block 1: known PeerRouteInfo -> LocalRouter + RemoteEndpoint with actual slug "anthropic"
+        let b1 = &blocks[0];
+        assert_eq!(b1.hop_count, 3);
+        assert_eq!(b1.hops[0].kind, HopKind::HostProcess);
+        assert_eq!(b1.hops[0].router_target, None);
+        assert_eq!(b1.hops[1].kind, HopKind::LocalRouter);
+        assert_eq!(b1.hops[1].id, "router:3425:anthropic");
+        assert_eq!(b1.hops[1].detail, "127.0.0.1:3425 · /p/anthropic");
+        assert_eq!(b1.hops[1].router_target.as_deref(), Some("anthropic"));
+        assert!(b1.hops[1].blocked_or_paused);
+        assert_eq!(b1.hops[2].kind, HopKind::RemoteEndpoint);
+        assert_eq!(b1.hops[2].id, "prov:anthropic");
+        assert_eq!(b1.hops[2].label, "Anthropic Official");
+        assert_eq!(b1.hops[2].detail, "api.anthropic.com");
+        assert_eq!(b1.hops[2].router_target.as_deref(), Some("anthropic"));
+        assert!(b1.hops[2].blocked_or_paused);
+        assert_eq!(b1.final_target, "Anthropic Official (anthropic)");
+        assert!(b1.blocked);
+
+        // Block 2: unknown PeerRouteInfo -> awaiting request, router_target: None, NOT deepseek!
+        let b2 = &blocks[1];
+        assert_eq!(b2.hop_count, 2);
+        assert_eq!(b2.hops[1].kind, HopKind::LocalRouter);
+        assert_eq!(b2.hops[1].router_target, None);
+        assert_eq!(b2.hops[1].detail, "127.0.0.1:3425 · awaiting request");
+        assert!(!b2.hops[1].blocked_or_paused);
+        assert_eq!(b2.final_target, "Local Router :3425");
+        assert!(!b2.blocked);
+    }
+
+    #[test]
+    fn test_stitch_relay_forwarding_to_local_router_uses_peer_route() {
+        let raw_conns = vec![
+            RawTcpConn {
+                pid: 100,
+                local_addr: "127.0.0.1:51001".to_string(),
+                remote_addr: "127.0.0.1:8080".to_string(),
+                state: "ESTABLISHED".to_string(),
+            },
+            RawTcpConn {
+                pid: 200,
+                local_addr: "127.0.0.1:51002".to_string(),
+                remote_addr: "127.0.0.1:3426".to_string(),
+                state: "ESTABLISHED".to_string(),
+            },
+        ];
+        let mut listeners = HashMap::new();
+        listeners.insert(
+            8080,
+            ListenerOwner {
+                pid: 200,
+                proc_name: "litellm".to_string(),
+                bind_addr: "127.0.0.1:8080".to_string(),
+                port: 8080,
+            },
+        );
+        let mut pid_fallback = HashMap::new();
+        pid_fallback.insert(
+            200,
+            PeerRouteInfo {
+                provider_slug: "openai".to_string(),
+                provider_name: "OpenAI".to_string(),
+                upstream_host: "api.openai.com".to_string(),
+            },
+        );
+
+        let mut attached = HashSet::new();
+        let blocks = stitch_pipeline_from_pid_with_routes(
+            "app:cursor",
+            100,
+            "Cursor",
+            false,
+            &raw_conns,
+            &listeners,
+            &DockerSnapshot::default(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            "127.0.0.1:3426",
+            "deepseek",
+            &HashMap::new(),
+            Some(&pid_fallback),
+            &mut attached,
+        );
+
+        assert_eq!(blocks.len(), 1);
+        let blk = &blocks[0];
+        assert_eq!(blk.hop_count, 4);
+        assert_eq!(blk.hops[0].kind, HopKind::HostProcess);
+        assert_eq!(blk.hops[1].kind, HopKind::LocalRelay);
+        assert_eq!(blk.hops[1].router_target, None);
+        assert_eq!(blk.hops[2].kind, HopKind::LocalRouter);
+        assert_eq!(blk.hops[2].router_target.as_deref(), Some("openai"));
+        assert_eq!(blk.hops[3].kind, HopKind::RemoteEndpoint);
+        assert_eq!(blk.hops[3].router_target.as_deref(), Some("openai"));
+        assert_eq!(blk.final_target, "OpenAI (openai)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pid_validation_rejects_self_init_descendant_and_untracked() {
+        let probe = OsProbe::new();
+
+        // Reject PID 0, 1, self_pid
+        assert!(probe.set_process_stopped(0, true).is_err());
+        assert!(probe.set_process_stopped(1, true).is_err());
+        assert!(probe.set_process_stopped(std::process::id(), true).is_err());
+
+        // Direct child is a descendant of self_pid -> MUST be rejected even if registered
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep child");
+        let child_pid = child.id();
+        probe
+            .register_tracked_pid_for_test(child_pid)
+            .expect("register child pid");
+        let err = probe
+            .set_process_stopped(child_pid, true)
+            .expect_err("direct child must be rejected as descendant");
+        assert!(err.contains("descendant"));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stop_auto_wal_start_time_recovery_and_restore_all() {
+        let journal = Arc::new(ControlJournal::in_memory());
+        let probe = OsProbe::with_journal(Some(journal.clone()));
+
+        // Spawn a detached sleep reparented to PID 1 so it is NOT a descendant of self_pid
+        let out = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!"])
+            .output()
+            .expect("spawn detached sleep");
+        let pid: u32 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("parse detached pid");
+
+        // Give OS a tiny moment to reparent after sh exits
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Untracked PID must be rejected before registration
+        let err = probe
+            .set_process_stopped(pid, true)
+            .expect_err("untracked PID must be rejected");
+        assert!(err.contains("untracked"));
+
+        // Register real identity and auto-freeze
+        probe
+            .register_tracked_pid_for_test(pid)
+            .expect("register detached pid");
+        probe
+            .set_process_stopped_auto(pid)
+            .expect("auto-stop registered detached pid");
+
+        // Verify WAL captured record with auto_frozen = true
+        let wal = journal.snapshot_controls();
+        assert_eq!(wal.stopped_processes.len(), 1);
+        assert_eq!(wal.stopped_processes[0].pid, pid);
+        assert!(wal.stopped_processes[0].auto_frozen);
+        let real_start_time = wal.stopped_processes[0].start_time;
+
+        // Verify recover_from_records with WRONG start_time does NOT resume the stopped process
+        let wrong_rec = StoppedProcessRecord {
+            pid,
+            start_time: real_start_time.wrapping_add(9999),
+            name: "sleep".to_string(),
+            auto_frozen: true,
+            frozen_at_ms: 1,
+        };
+        probe.recover_from_records(&[wrong_rec]);
+        std::thread::sleep(Duration::from_millis(30));
+        {
+            let mut sys = probe.system.write().unwrap();
+            let target = sysinfo::Pid::from_u32(pid);
+            sys.refresh_processes(ProcessesToUpdate::Some(&[target]));
+            let proc_entry = sys.process(target).expect("process still alive");
+            assert!(
+                is_process_stopped_os(pid, proc_entry),
+                "mismatched start_time must NOT resume stopped process"
+            );
+        }
+
+        // Restore all stopped processes -> sends SIGCONT and removes from WAL
+        probe.restore_all_stopped_processes();
+        assert!(journal.snapshot_controls().stopped_processes.is_empty());
+
+        std::thread::sleep(Duration::from_millis(30));
+        {
+            let mut sys = probe.system.write().unwrap();
+            let target = sysinfo::Pid::from_u32(pid);
+            sys.refresh_processes(ProcessesToUpdate::Some(&[target]));
+            let proc_entry = sys.process(target).expect("process still alive");
+            assert!(
+                !is_process_stopped_os(pid, proc_entry),
+                "restore_all_stopped_processes must resume process"
+            );
+        }
+
+        // Resuming a running process that is NOT in stopped_pids must be rejected
+        assert!(probe.set_process_stopped(pid, false).is_err());
+
+        // Clean up detached sleep process
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+}

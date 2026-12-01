@@ -13,6 +13,7 @@ import type {
   ProcessNode,
   TransportVia,
 } from "../types/monitor";
+import { ConfirmActionDialog } from "./ConfirmActionDialog";
 
 export type FlowFilter =
   | { kind: "process"; pid: number; label: string }
@@ -85,6 +86,9 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
 
   const [curves, setCurves] = useState<CurveSpec[]>([]);
   const [svgSize, setSvgSize] = useState({ width: 0, height: 0 });
+  const [pendingStopProc, setPendingStopProc] = useState<ProcessNode | null>(
+    null
+  );
 
   const routerConnCount = useMemo(
     () => connections.filter((c) => c.via === "router").length,
@@ -447,7 +451,11 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
                         disabled={isBusy}
                         onClick={(e) => {
                           e.stopPropagation();
-                          onToggleProcessStop(proc.pid, !proc.stopped);
+                          if (proc.stopped) {
+                            onToggleProcessStop(proc.pid, false);
+                          } else {
+                            setPendingStopProc(proc);
+                          }
                         }}
                         className={`shrink-0 rounded border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-50 ${
                           proc.stopped
@@ -711,6 +719,35 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
           )}
         </div>
       </div>
+
+      <ConfirmActionDialog
+        open={pendingStopProc !== null}
+        title="确认暂停进程 (SIGSTOP)？"
+        description="暂停后该进程将停止执行与网络通信，直到您点击「恢复」。"
+        details={
+          pendingStopProc
+            ? [
+                { label: "进程名称", value: pendingStopProc.name },
+                {
+                  label: "PID",
+                  value: String(pendingStopProc.pid),
+                  mono: true,
+                },
+              ]
+            : undefined
+        }
+        note="该操作可随时一键恢复；退出 Lucent 时也会自动恢复进程运行。"
+        confirmLabel="确认暂停"
+        tone="danger"
+        busy={pendingStopProc !== null && busyPid === pendingStopProc.pid}
+        onConfirm={() => {
+          if (!pendingStopProc) return;
+          const pid = pendingStopProc.pid;
+          setPendingStopProc(null);
+          onToggleProcessStop(pid, true);
+        }}
+        onCancel={() => setPendingStopProc(null)}
+      />
     </section>
   );
 };

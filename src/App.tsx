@@ -4,6 +4,7 @@ import {
   controlChainHop,
   deleteProvider,
   getMonitorSnapshot,
+  probeDockerConnections,
   setBurstFuseConfig,
   setDefaultProvider,
   setProcessStopped,
@@ -13,6 +14,7 @@ import {
 } from "./api/client";
 import { AppDetailView } from "./components/AppDetailView";
 import { AppOverviewGrid } from "./components/AppOverviewGrid";
+import { ConfirmActionDialog } from "./components/ConfirmActionDialog";
 import { ProvidersView } from "./components/ProvidersView";
 import type {
   ChainHopAction,
@@ -26,6 +28,7 @@ type ActiveScreen =
   | { kind: "providers" };
 
 const THRESHOLD_PRESETS_MB = [5, 10, 25, 50];
+const AUTO_RESUME_PRESETS_SECS = [15, 30, 60, 120, 0];
 
 const EMPTY_SNAPSHOT: MonitorSnapshot = {
   listenAddr: "127.0.0.1:3425",
@@ -38,6 +41,7 @@ const EMPTY_SNAPSHOT: MonitorSnapshot = {
   blockedTargets: [],
   burstThresholdMb: 10,
   autoFreezeOnBurst: false,
+  autoResumeSecs: 30,
   appGroups: [],
   interfaceStats: [],
   processes: [],
@@ -75,6 +79,9 @@ export const App: React.FC = () => {
   const [busyPid, setBusyPid] = useState<number | null>(null);
   const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
   const [updatingFuse, setUpdatingFuse] = useState<boolean>(false);
+  const [probingDocker, setProbingDocker] = useState<boolean>(false);
+  const [confirmEnableAutoFreeze, setConfirmEnableAutoFreeze] =
+    useState<boolean>(false);
 
   const pausedRef = useRef<boolean>(false);
   const latestBufferedRef = useRef<MonitorSnapshot | null>(null);
@@ -106,6 +113,9 @@ export const App: React.FC = () => {
       },
       (status) => {
         setStreamStatus(status);
+      },
+      (message) => {
+        setErrorBanner(message);
       }
     );
     return unsubscribe;
@@ -176,7 +186,8 @@ export const App: React.FC = () => {
     try {
       const next = await setBurstFuseConfig(
         nextThreshold,
-        snapshot.autoFreezeOnBurst
+        snapshot.autoFreezeOnBurst,
+        snapshot.autoResumeSecs
       );
       applySnapshot(next);
     } catch (err) {
@@ -188,13 +199,36 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleToggleAutoFreeze = async () => {
+  const handleCycleAutoResumeSecs = async () => {
+    const idx = AUTO_RESUME_PRESETS_SECS.indexOf(snapshot.autoResumeSecs);
+    const nextSecs =
+      AUTO_RESUME_PRESETS_SECS[(idx + 1) % AUTO_RESUME_PRESETS_SECS.length];
     setUpdatingFuse(true);
     setErrorBanner(null);
     try {
       const next = await setBurstFuseConfig(
         snapshot.burstThresholdMb,
-        !snapshot.autoFreezeOnBurst
+        snapshot.autoFreezeOnBurst,
+        nextSecs
+      );
+      applySnapshot(next);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "更新自动恢复时长失败"
+      );
+    } finally {
+      setUpdatingFuse(false);
+    }
+  };
+
+  const executeSetAutoFreeze = async (enable: boolean) => {
+    setUpdatingFuse(true);
+    setErrorBanner(null);
+    try {
+      const next = await setBurstFuseConfig(
+        snapshot.burstThresholdMb,
+        enable,
+        snapshot.autoResumeSecs
       );
       applySnapshot(next);
     } catch (err) {
@@ -203,6 +237,31 @@ export const App: React.FC = () => {
       );
     } finally {
       setUpdatingFuse(false);
+    }
+  };
+
+  const handleToggleAutoFreeze = () => {
+    if (snapshot.autoFreezeOnBurst) {
+      // Turning OFF is a safe restore/undo action: immediate 1-click
+      void executeSetAutoFreeze(false);
+    } else {
+      // Turning ON requires explicit confirmation
+      setConfirmEnableAutoFreeze(true);
+    }
+  };
+
+  const handleProbeDocker = async (containerIds?: string[]) => {
+    setProbingDocker(true);
+    setErrorBanner(null);
+    try {
+      const next = await probeDockerConnections(containerIds);
+      applySnapshot(next);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "探测容器连接失败"
+      );
+    } finally {
+      setProbingDocker(false);
     }
   };
 
@@ -353,7 +412,7 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {/* Burst-Fuse Control Pill */}
+          {/* Burst-Fuse Control Pill + Auto-Resume TTL Selector */}
           <div className="inline-flex items-center overflow-hidden rounded-md border border-[#E2E8F0] bg-[#F8FAFC] text-[11px]">
             <button
               type="button"
@@ -367,7 +426,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               disabled={updatingFuse}
-              onClick={() => void handleToggleAutoFreeze()}
+              onClick={handleToggleAutoFreeze}
               title="开启后：10s 突发上传超过阈值时自动挂起对应进程或容器一次"
               className={`border-l border-[#E2E8F0] px-2 py-0.5 font-semibold transition-colors disabled:opacity-50 ${
                 snapshot.autoFreezeOnBurst
@@ -376,6 +435,18 @@ export const App: React.FC = () => {
               }`}
             >
               自动冻结 {snapshot.autoFreezeOnBurst ? "ON" : "OFF"}
+            </button>
+            <button
+              type="button"
+              disabled={updatingFuse}
+              onClick={() => void handleCycleAutoResumeSecs()}
+              title="点击切换自动冻结后的自动恢复倒计时 (15 / 30 / 60 / 120 / 0 手动)"
+              className="font-mono-tabular border-l border-[#E2E8F0] px-2 py-0.5 font-medium text-[#475569] hover:bg-white hover:text-[#0F172A] disabled:opacity-50"
+            >
+              自动恢复:{" "}
+              {snapshot.autoResumeSecs > 0
+                ? `${snapshot.autoResumeSecs}s`
+                : "手动"}
             </button>
           </div>
 
@@ -454,11 +525,13 @@ export const App: React.FC = () => {
             inFlightCount={snapshot.inFlightCount}
             busyPid={busyPid}
             busyActionKey={busyActionKey}
+            probingDocker={probingDocker}
             onBack={() => setScreen({ kind: "overview" })}
             onToggleProcessStop={(pid, stopped) =>
               void handleToggleProcessStop(pid, stopped)
             }
             onControlHop={handleControlHop}
+            onProbeDocker={handleProbeDocker}
             onClearTraffic={handleClearTraffic}
           />
         ) : (
@@ -476,6 +549,39 @@ export const App: React.FC = () => {
           />
         )}
       </main>
+
+      <ConfirmActionDialog
+        open={confirmEnableAutoFreeze}
+        title="确认开启「突发上传自动冻结」？"
+        description="开启后，当任意 AI 应用 10 秒内累计上传流量超过阈值时，Lucent 将自动暂停其对应进程或 Docker 容器。"
+        details={[
+          {
+            label: "触发阈值",
+            value: `${snapshot.burstThresholdMb} MB / 10s`,
+            mono: true,
+          },
+          {
+            label: "自动恢复时长",
+            value:
+              snapshot.autoResumeSecs > 0
+                ? `${snapshot.autoResumeSecs}s 后自动恢复`
+                : "0s (仅手动恢复)",
+            mono: true,
+          },
+        ]}
+        note="触发自动冻结后，您可以随时一键提前恢复；若 Lucent 退出，所有被自动冻结的进程与容器也会自动恢复。"
+        confirmLabel="确认开启自动冻结"
+        tone="warning"
+        busy={updatingFuse}
+        onConfirm={async () => {
+          try {
+            await executeSetAutoFreeze(true);
+          } finally {
+            setConfirmEnableAutoFreeze(false);
+          }
+        }}
+        onCancel={() => setConfirmEnableAutoFreeze(false)}
+      />
     </div>
   );
 };

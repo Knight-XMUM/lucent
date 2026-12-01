@@ -1,16 +1,19 @@
+use crate::monitor::controls::ControlJournal;
 use crate::monitor::docker_probe::DockerProbe;
 use crate::monitor::net_rates::NetRateCollector;
-use crate::monitor::os_probe::OsProbe;
-use crate::monitor::providers::{extract_host_from_url, ProviderRegistry};
+use crate::monitor::os_probe::{extract_port_from_addr, OsProbe};
+use crate::monitor::providers::{extract_host_from_url, is_self_loop_url, ProviderRegistry};
 use crate::monitor::{
-    extract_model_name, has_secret_flag, inspect_payload_flags, now_ms, ApiTrafficRecord,
-    AppGroupNode, BurstTracker, ChainHopAction, ChainHopActionKind, ConnectionEdge, EndpointNode,
-    HopKind, MonitorSnapshot, NetworkInterfaceStat, ProcessNode, TrafficStore, TransportVia,
-    UpsertProviderInput, LISTEN_ADDR,
+    has_secret_flag, inspect_payload_all, now_ms, ApiTrafficRecord, AppGroupNode,
+    AutoFrozenTarget, BurstTracker, ChainHopAction, ChainHopActionKind, ConnectionEdge,
+    EndpointNode, HopKind, MonitorSnapshot, NetworkInterfaceStat, PeerRouteInfo, ProcessNode,
+    TrafficStore, TransportVia, UpsertProviderInput, DEFAULT_AUTO_RESUME_SECS, LISTEN_ADDR,
 };
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
@@ -25,20 +28,104 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// Strictly loopback-only bind host & port range (127.0.0.1:3425, fallback 3426..=3435 on AddrInUse).
 pub const GATEWAY_LISTEN_HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 pub const GATEWAY_LISTEN_PORT: u16 = 3425;
 pub const GATEWAY_FALLBACK_MAX_PORT: u16 = 3435;
 
+pub const DEFAULT_MAX_PROXY_BODY_MB: usize = 64;
+const MIN_MAX_PROXY_BODY_MB: usize = 1;
+const MAX_MAX_PROXY_BODY_MB: usize = 256;
+const ADMIN_MAX_BODY_BYTES: usize = 256 * 1024;
+
 const STREAM_BROADCAST_THROTTLE: Duration = Duration::from_millis(150);
+const PEER_ROUTE_TTL: Duration = Duration::from_secs(300);
 
 pub fn gateway_socket_addr() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(GATEWAY_LISTEN_HOST), GATEWAY_LISTEN_PORT)
+}
+
+/// Read max proxy request body limit from `LUCENT_MAX_BODY_MB` clamped to `1..=256` MiB (default 64 MiB).
+pub fn max_proxy_body_bytes() -> usize {
+    let mb = std::env::var("LUCENT_MAX_BODY_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(MIN_MAX_PROXY_BODY_MB, MAX_MAX_PROXY_BODY_MB))
+        .unwrap_or(DEFAULT_MAX_PROXY_BODY_MB);
+    mb * 1024 * 1024
+}
+
+/// Select the highest-TX non-stopped PID in `group_id` for burst auto-freeze.
+/// Maximizes `(tx_bytes_per_sec, active_conn_count, total_tx_bytes)` and requires `tx_bytes_per_sec > 0`.
+pub fn select_auto_freeze_pid(group_id: &str, processes: &[ProcessNode]) -> Option<u32> {
+    processes
+        .iter()
+        .filter(|p| p.app_group_id == group_id && !p.stopped && p.tx_bytes_per_sec > 0)
+        .max_by_key(|p| (p.tx_bytes_per_sec, p.active_conn_count, p.total_tx_bytes))
+        .map(|p| p.pid)
+}
+
+fn generate_random_hex(byte_len: usize) -> String {
+    let mut buf = vec![0u8; byte_len];
+    getrandom::getrandom(&mut buf).expect("OS CSPRNG unavailable");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(byte_len * 2);
+    for b in buf {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn resolve_monitor_token() -> String {
+    if let Ok(raw) = std::env::var("LUCENT_ADMIN_TOKEN") {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 32 {
+            return trimmed.to_string();
+        }
+    }
+    generate_random_hex(32)
+}
+
+fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() {
+        let _ = b.ct_eq(b);
+        return false;
+    }
+    bool::from(a.ct_eq(b))
+}
+
+fn is_local_target_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback() || v4.is_unspecified(),
+        Some(url::Host::Ipv6(v6)) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6
+                    .to_ipv4_mapped()
+                    .map(|v4| v4.is_loopback() || v4.is_unspecified())
+                    .unwrap_or(false)
+        }
+        Some(url::Host::Domain(domain)) => {
+            let d = domain.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost"
+                || d.ends_with(".localhost")
+                || d == "host.docker.internal"
+                || d == "host.containers.internal"
+        }
+        None => false,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +140,15 @@ pub struct StopProcessPayload {
 pub struct BurstFuseConfigPayload {
     pub threshold_mb: u64,
     pub auto_freeze: bool,
+    #[serde(default)]
+    pub auto_resume_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockerProbePayload {
+    #[serde(default)]
+    pub container_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -67,6 +163,26 @@ struct CachedOsData {
     initialized: bool,
 }
 
+/// Optional peer socket address extractor: reads `ConnectInfo<SocketAddr>` from request extensions
+/// when served over TCP, and yields `None` for in-process `oneshot` tests without `ConnectInfo`.
+pub struct OptionalPeerAddr(pub Option<SocketAddr>);
+
+#[axum::async_trait]
+impl<S> FromRequestParts<S> for OptionalPeerAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let addr = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0);
+        Ok(OptionalPeerAddr(addr))
+    }
+}
+
 /// Shared application state for both Tauri commands and the loopback HTTP/SSE router.
 pub struct AppState {
     pub providers: ProviderRegistry,
@@ -75,12 +191,18 @@ pub struct AppState {
     pub net_rates: NetRateCollector,
     pub traffic: TrafficStore,
     pub http_client: reqwest::Client,
+    journal: Arc<ControlJournal>,
+    http_admin_enabled: bool,
+    monitor_token: String,
+    instance_id: String,
     blocked_targets: RwLock<HashSet<String>>,
     burst_tracker: RwLock<BurstTracker>,
+    peer_routes: RwLock<HashMap<String, (PeerRouteInfo, Instant)>>,
     listen_addr: RwLock<String>,
     cached_os: RwLock<CachedOsData>,
     snapshot_tx: broadcast::Sender<MonitorSnapshot>,
     monitor_shutdown: AtomicBool,
+    shutdown_once: AtomicBool,
 }
 
 impl Default for AppState {
@@ -91,31 +213,84 @@ impl Default for AppState {
 
 impl AppState {
     pub fn new() -> Self {
-        Self::with_providers(ProviderRegistry::new())
+        let http_admin_enabled = std::env::var("LUCENT_ENABLE_HTTP_ADMIN")
+            .ok()
+            .as_deref()
+            == Some("1");
+        let journal = Arc::new(ControlJournal::default_disk());
+        Self::with_config(ProviderRegistry::new(), journal, http_admin_enabled)
     }
 
     pub fn for_test() -> Self {
-        Self::with_providers(ProviderRegistry::in_memory())
+        let journal = Arc::new(ControlJournal::in_memory());
+        Self::with_config(ProviderRegistry::in_memory(), journal, true)
     }
 
-    fn with_providers(providers: ProviderRegistry) -> Self {
+    pub fn for_test_with_journal(journal: ControlJournal) -> Self {
+        Self::with_config(ProviderRegistry::in_memory(), Arc::new(journal), true)
+    }
+
+    pub fn for_test_with_http_admin(enable_http_admin: bool) -> Self {
+        let journal = Arc::new(ControlJournal::in_memory());
+        Self::with_config(ProviderRegistry::in_memory(), journal, enable_http_admin)
+    }
+
+    fn with_config(
+        providers: ProviderRegistry,
+        journal: Arc<ControlJournal>,
+        http_admin_enabled: bool,
+    ) -> Self {
         let http_client = reqwest::Client::builder()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let (snapshot_tx, _) = broadcast::channel(64);
+        let os_probe = OsProbe::with_journal(Some(journal.clone()));
+        let docker_probe = DockerProbe::with_journal(Some(journal.clone()));
         Self {
             providers,
-            os_probe: OsProbe::new(),
-            docker_probe: DockerProbe::new(),
+            os_probe,
+            docker_probe,
             net_rates: NetRateCollector::new(),
             traffic: TrafficStore::new(),
             http_client,
+            journal,
+            http_admin_enabled,
+            monitor_token: resolve_monitor_token(),
+            instance_id: generate_random_hex(16),
             blocked_targets: RwLock::new(HashSet::new()),
             burst_tracker: RwLock::new(BurstTracker::new()),
+            peer_routes: RwLock::new(HashMap::new()),
             listen_addr: RwLock::new(LISTEN_ADDR.to_string()),
             cached_os: RwLock::new(CachedOsData::default()),
             snapshot_tx,
             monitor_shutdown: AtomicBool::new(false),
+            shutdown_once: AtomicBool::new(false),
+        }
+    }
+
+    pub fn is_http_admin_enabled(&self) -> bool {
+        self.http_admin_enabled
+    }
+
+    pub fn monitor_token(&self) -> &str {
+        &self.monitor_token
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    /// Inject synthetic `AppGroupNode`s and `ProcessNode`s into the cached OS snapshot
+    /// for deterministic testing of `BlockWholePipeline` and burst-control paths without `lsof`.
+    pub fn inject_cached_os_for_test(
+        &self,
+        app_groups: Vec<AppGroupNode>,
+        processes: Vec<ProcessNode>,
+    ) {
+        if let Ok(mut guard) = self.cached_os.write() {
+            guard.app_groups = app_groups;
+            guard.processes = processes;
+            guard.initialized = true;
         }
     }
 
@@ -153,11 +328,55 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    pub fn set_burst_fuse_config(&self, threshold_mb: u64, auto_freeze: bool) -> MonitorSnapshot {
+    pub fn set_burst_fuse_config(
+        &self,
+        threshold_mb: u64,
+        auto_freeze: bool,
+        auto_resume_secs: Option<u64>,
+    ) -> MonitorSnapshot {
         if let Ok(mut guard) = self.burst_tracker.write() {
             guard.set_config(threshold_mb, auto_freeze);
+            if let Some(secs) = auto_resume_secs {
+                guard.set_auto_resume_secs(secs);
+            }
         }
         self.broadcast_now()
+    }
+
+    pub fn clear_auto_frozen_for_pid(&self, pid: u32) {
+        let group_id = self.cached_os.read().ok().and_then(|g| {
+            g.processes
+                .iter()
+                .find(|p| p.pid == pid)
+                .map(|p| p.app_group_id.clone())
+        });
+        if let Some(gid) = group_id {
+            if let Ok(mut b) = self.burst_tracker.write() {
+                b.clear_auto_frozen(&gid);
+            }
+        }
+    }
+
+    fn record_peer_route(&self, peer_addr: SocketAddr, info: PeerRouteInfo) {
+        let now = Instant::now();
+        if let Ok(mut guard) = self.peer_routes.write() {
+            if guard.len() > 256 {
+                guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= PEER_ROUTE_TTL);
+            }
+            guard.insert(peer_addr.to_string(), (info, now));
+        }
+    }
+
+    fn snapshot_peer_routes(&self, now: Instant) -> HashMap<String, PeerRouteInfo> {
+        if let Ok(mut guard) = self.peer_routes.write() {
+            guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= PEER_ROUTE_TTL);
+            guard
+                .iter()
+                .map(|(k, (info, _))| (k.clone(), info.clone()))
+                .collect()
+        } else {
+            HashMap::new()
+        }
     }
 
     /// Execute a single-hop or whole-pipeline control action (`processStop`, `dockerPause`, `dockerNetDisconnect`,
@@ -178,6 +397,8 @@ impl AppState {
                         if let Ok(mut b) = self.burst_tracker.write() {
                             b.clear_auto_frozen(gid);
                         }
+                    } else {
+                        self.clear_auto_frozen_for_pid(pid);
                     }
                 }
             }
@@ -200,58 +421,87 @@ impl AppState {
                 self.set_target_blocked(&action.target_id, action.enable);
             }
             ChainHopActionKind::BlockWholePipeline => {
+                let target_id_trimmed = action.target_id.trim();
                 let target_block = self.cached_os.read().ok().and_then(|g| {
-                    g.app_groups
-                        .iter()
-                        .flat_map(|ag| ag.pipeline_blocks.iter())
-                        .find(|b| {
-                            b.id == action.target_id
-                                || action
-                                    .app_group_id
-                                    .as_deref()
-                                    .map(|gid| b.app_group_id == gid)
-                                    .unwrap_or(false)
+                    if !target_id_trimmed.is_empty() {
+                        g.app_groups
+                            .iter()
+                            .flat_map(|ag| ag.pipeline_blocks.iter())
+                            .find(|b| b.id == target_id_trimmed)
+                            .cloned()
+                    } else {
+                        action.app_group_id.as_deref().and_then(|gid| {
+                            g.app_groups
+                                .iter()
+                                .flat_map(|ag| ag.pipeline_blocks.iter())
+                                .find(|b| b.app_group_id == gid)
+                                .cloned()
                         })
-                        .cloned()
+                    }
                 });
 
-                if let Some(block) = target_block {
-                    // Pick the highest-precision reversible control point: Docker -> LocalRouter -> LocalRelay -> HostProcess
-                    if let Some(docker_hop) = block
-                        .hops
-                        .iter()
-                        .find(|h| h.kind == HopKind::DockerContainer && h.container_id.is_some())
-                    {
-                        if let Some(ref cid) = docker_hop.container_id {
-                            self.docker_probe.pause_container(cid, action.enable)?;
-                        }
-                    } else if block.hops.iter().any(|h| h.kind == HopKind::LocalRouter) {
-                        let default_slug = self
-                            .providers
-                            .default_provider()
-                            .map(|p| p.slug)
-                            .unwrap_or_else(|| "deepseek".to_string());
-                        self.set_target_blocked(&default_slug, action.enable);
-                    } else if let Some(relay_hop) = block
-                        .hops
-                        .iter()
-                        .find(|h| h.kind == HopKind::LocalRelay && h.pid.is_some())
-                    {
-                        if let Some(pid) = relay_hop.pid {
-                            self.os_probe.set_process_stopped(pid, action.enable)?;
-                        }
-                    } else if let Some(proc_hop) = block
-                        .hops
-                        .iter()
-                        .find(|h| h.kind == HopKind::HostProcess && h.pid.is_some())
-                    {
-                        if let Some(pid) = proc_hop.pid {
-                            self.os_probe.set_process_stopped(pid, action.enable)?;
-                        }
+                let Some(block) = target_block else {
+                    return Err(format!(
+                        "No matching pipeline block found for target '{}'",
+                        action.target_id
+                    ));
+                };
+
+                // Priority order:
+                // 1. DockerContainer (container_id.is_some())
+                // 2. LocalRouter / RemoteEndpoint with explicit actual router_target (NEVER guess default_provider)
+                // 3. LocalRelay (pid.is_some())
+                // 4. HostProcess (pid.is_some())
+                if let Some(cid) = block.hops.iter().find_map(|h| {
+                    if h.kind == HopKind::DockerContainer {
+                        h.container_id.as_deref()
+                    } else {
+                        None
                     }
+                }) {
+                    self.docker_probe.pause_container(cid, action.enable)?;
+                } else if let Some(target) = block
+                    .hops
+                    .iter()
+                    .find_map(|h| {
+                        if h.kind == HopKind::LocalRouter {
+                            h.router_target.as_deref().filter(|s| !s.trim().is_empty())
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        block.hops.iter().find_map(|h| {
+                            if h.kind == HopKind::RemoteEndpoint {
+                                h.router_target.as_deref().filter(|s| !s.trim().is_empty())
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                {
+                    self.set_target_blocked(target, action.enable);
+                } else if let Some(pid) = block.hops.iter().find_map(|h| {
+                    if h.kind == HopKind::LocalRelay {
+                        h.pid
+                    } else {
+                        None
+                    }
+                }) {
+                    self.os_probe.set_process_stopped(pid, action.enable)?;
+                } else if let Some(pid) = block.hops.iter().find_map(|h| {
+                    if h.kind == HopKind::HostProcess {
+                        h.pid
+                    } else {
+                        None
+                    }
+                }) {
+                    self.os_probe.set_process_stopped(pid, action.enable)?;
                 } else {
-                    // Fallback: treat target_id as a router target slug/host
-                    self.set_target_blocked(&action.target_id, action.enable);
+                    return Err(format!(
+                        "Pipeline block '{}' has no controllable hop",
+                        block.id
+                    ));
                 }
 
                 if !action.enable {
@@ -259,6 +509,8 @@ impl AppState {
                         if let Ok(mut b) = self.burst_tracker.write() {
                             b.clear_auto_frozen(gid);
                         }
+                    } else if let Ok(mut b) = self.burst_tracker.write() {
+                        b.clear_auto_frozen(&block.app_group_id);
                     }
                 }
             }
@@ -276,12 +528,55 @@ impl AppState {
 
     pub fn set_listen_addr(&self, addr: String) {
         if let Ok(mut guard) = self.listen_addr.write() {
-            *guard = addr;
+            *guard = addr.clone();
         }
+        self.providers.reconcile_for_listen_addr(&addr);
+    }
+
+    pub fn on_listen_addr_bound(&self, bound_addr: SocketAddr) {
+        self.set_listen_addr(bound_addr.to_string());
     }
 
     pub fn subscribe_snapshots(&self) -> broadcast::Receiver<MonitorSnapshot> {
         self.snapshot_tx.subscribe()
+    }
+
+    /// Startup crash recovery: restore any stale frozen processes or paused/disconnected containers
+    /// recorded in a previous Lucent instance's WAL journal, then clear the journal.
+    pub fn recover_stale_controls(&self) {
+        if let Some(stale) = self.journal.load_stale_for_recovery() {
+            tracing::warn!(
+                "Recovering stale controls from previous Lucent PID {} ({} processes, {} paused containers, {} disconnected networks)",
+                stale.owner_pid,
+                stale.stopped_processes.len(),
+                stale.paused_containers.len(),
+                stale.disconnected_networks.len()
+            );
+            self.os_probe.recover_from_records(&stale.stopped_processes);
+            self.docker_probe.recover_from_records(
+                &stale.paused_containers,
+                &stale.disconnected_networks,
+            );
+            self.journal.clear_all();
+        }
+    }
+
+    /// Restore all host processes and Docker containers controlled by this Lucent instance and clear WAL.
+    pub fn restore_all_controls(&self) {
+        self.os_probe.restore_all_stopped_processes();
+        self.docker_probe.restore_all_controls();
+        self.journal.clear_all();
+    }
+
+    /// Trigger on-demand Docker `/proc/net/tcp` probing for selected (or all AI-related) containers
+    /// and immediately refresh & broadcast the updated `MonitorSnapshot`.
+    pub fn probe_docker_connections(
+        &self,
+        container_ids: Option<Vec<String>>,
+    ) -> Result<MonitorSnapshot, String> {
+        self.docker_probe
+            .probe_container_tcp_on_demand(container_ids.as_deref())?;
+        Ok(self.refresh_os_sync())
     }
 
     /// Instant non-blocking snapshot combining the latest 1s OS probe cache with live traffic & providers.
@@ -298,7 +593,7 @@ impl AppState {
         let (
             docker_available,
             active_container_count,
-            app_groups,
+            mut app_groups,
             interface_stats,
             processes,
             connections,
@@ -319,11 +614,17 @@ impl AppState {
             })
             .unwrap_or_default();
 
-        let (burst_threshold_mb, auto_freeze_on_burst) = self
+        let now = Instant::now();
+        let (burst_threshold_mb, auto_freeze_on_burst, auto_resume_secs) = self
             .burst_tracker
             .read()
-            .map(|b| (b.threshold_mb, b.auto_freeze))
-            .unwrap_or((10, false));
+            .map(|b| {
+                for g in &mut app_groups {
+                    g.auto_resume_remaining_secs = b.remaining_auto_resume_secs(&g.id, now);
+                }
+                (b.threshold_mb, b.auto_freeze, b.auto_resume_secs)
+            })
+            .unwrap_or((10, false, DEFAULT_AUTO_RESUME_SECS));
         let blocked_targets = self.blocked_targets_list();
 
         let total_tx_bytes_per_sec = processes
@@ -393,6 +694,7 @@ impl AppState {
             blocked_targets,
             burst_threshold_mb,
             auto_freeze_on_burst,
+            auto_resume_secs,
             app_groups,
             interface_stats,
             processes,
@@ -410,8 +712,51 @@ impl AppState {
         snap
     }
 
-    /// Run `OsProbe::collect` synchronously, evaluate 10s rolling burst alerts (+ optional auto-freeze), and update cache.
+    /// Run `OsProbe::collect_with_context` synchronously, process due auto-resumes,
+    /// evaluate 10s rolling burst alerts (+ optional top-TX auto-freeze), and update cache.
     pub fn refresh_os_sync(&self) -> MonitorSnapshot {
+        // 1. Process any due auto-resumes before collecting so resumed targets reflect immediately
+        let tick_start = Instant::now();
+        let due_resumes = self
+            .burst_tracker
+            .write()
+            .map(|mut tracker| tracker.take_due_auto_resumes(tick_start))
+            .unwrap_or_default();
+
+        for (gid, target) in due_resumes {
+            match target {
+                AutoFrozenTarget::Process(pid) => {
+                    if let Err(err) = self.os_probe.set_process_stopped(pid, false) {
+                        tracing::warn!(
+                            "Auto-resume SIGCONT failed for PID {} ({}): {}",
+                            pid,
+                            gid,
+                            err
+                        );
+                    } else {
+                        tracing::info!("Auto-resumed PID {} ({}) after burst-fuse TTL", pid, gid);
+                    }
+                }
+                AutoFrozenTarget::Container(cid) => {
+                    if let Err(err) = self.docker_probe.pause_container(&cid, false) {
+                        tracing::warn!(
+                            "Auto-resume docker unpause failed for {} ({}): {}",
+                            cid,
+                            gid,
+                            err
+                        );
+                    } else {
+                        tracing::info!(
+                            "Auto-resumed Docker container {} ({}) after burst-fuse TTL",
+                            cid,
+                            gid
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Collect OS / Docker topology using live peer_routes and self child PID exclusion
         let listen_addr = self.actual_listen_addr();
         let mut providers = self.providers.list();
         for p in &mut providers {
@@ -424,19 +769,25 @@ impl AppState {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let mut collected = self.os_probe.collect(
+        let peer_routes = self.snapshot_peer_routes(tick_start);
+        let extra_self_pids: Vec<u32> = self.net_rates.child_pid().into_iter().collect();
+
+        let mut collected = self.os_probe.collect_with_context(
             &providers,
             &traffic_stats,
             &net_rates,
             &self.docker_probe,
             &blocked_set,
             &listen_addr,
+            &peer_routes,
+            &extra_self_pids,
         );
 
-        // Update 10s rolling TX burst window per AppGroupNode and optionally auto-freeze once
+        // 3. Update 10s rolling TX burst window per AppGroupNode and pick top-TX target on auto-freeze
         let now = Instant::now();
-        let mut auto_freeze_pids: Vec<u32> = Vec::new();
-        let mut auto_freeze_containers: Vec<String> = Vec::new();
+        let mut freeze_candidates: Vec<(String, AutoFrozenTarget)> = Vec::new();
+        let mut unfreezable_groups: Vec<String> = Vec::new();
+
         if let Ok(mut tracker) = self.burst_tracker.write() {
             for group in &mut collected.app_groups {
                 let (rolling_10s, alert, should_freeze) =
@@ -445,25 +796,70 @@ impl AppState {
                 group.burst_alert = alert;
                 if should_freeze {
                     if group.is_docker_stack {
-                        if let Some(cid) = group
+                        let cid_opt = group
                             .pipeline_blocks
                             .iter()
                             .flat_map(|b| b.hops.iter())
-                            .find_map(|h| h.container_id.clone())
-                        {
-                            auto_freeze_containers.push(cid);
+                            .find_map(|h| {
+                                if h.kind == HopKind::DockerContainer && !h.blocked_or_paused {
+                                    h.container_id.clone()
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(cid) = cid_opt {
+                            freeze_candidates
+                                .push((group.id.clone(), AutoFrozenTarget::Container(cid)));
+                        } else {
+                            unfreezable_groups.push(group.id.clone());
                         }
-                    } else if let Some(&first_pid) = group.pids.first() {
-                        auto_freeze_pids.push(first_pid);
+                    } else if let Some(pid) =
+                        select_auto_freeze_pid(&group.id, &collected.processes)
+                    {
+                        freeze_candidates.push((group.id.clone(), AutoFrozenTarget::Process(pid)));
+                    } else {
+                        unfreezable_groups.push(group.id.clone());
                     }
                 }
             }
         }
-        for pid in auto_freeze_pids {
-            let _ = self.os_probe.set_process_stopped(pid, true);
+
+        // Execute freeze syscalls outside the burst_tracker lock
+        let mut frozen_ok: Vec<(String, AutoFrozenTarget)> = Vec::new();
+        let mut frozen_failed: Vec<String> = unfreezable_groups;
+
+        for (gid, target) in freeze_candidates {
+            let res = match &target {
+                AutoFrozenTarget::Process(pid) => self.os_probe.set_process_stopped_auto(*pid),
+                AutoFrozenTarget::Container(cid) => self.docker_probe.pause_container_auto(cid),
+            };
+            match res {
+                Ok(()) => frozen_ok.push((gid, target)),
+                Err(err) => {
+                    tracing::warn!(
+                        "Burst auto-freeze failed for {} ({:?}): {}",
+                        gid,
+                        target,
+                        err
+                    );
+                    frozen_failed.push(gid);
+                }
+            }
         }
-        for cid in auto_freeze_containers {
-            let _ = self.docker_probe.pause_container(&cid, true);
+
+        // Register successful auto-frozen targets for TTL countdown & auto-resume
+        let post_freeze_now = Instant::now();
+        if let Ok(mut tracker) = self.burst_tracker.write() {
+            for gid in frozen_failed {
+                tracker.clear_auto_frozen(&gid);
+            }
+            for (gid, target) in frozen_ok {
+                tracker.register_auto_frozen_target(&gid, target, post_freeze_now);
+            }
+            for group in &mut collected.app_groups {
+                group.auto_resume_remaining_secs =
+                    tracker.remaining_auto_resume_secs(&group.id, post_freeze_now);
+            }
         }
 
         if let Ok(mut guard) = self.cached_os.write() {
@@ -500,27 +896,154 @@ impl AppState {
         });
     }
 
+    /// Idempotent graceful shutdown: stops monitor loop, restores all frozen processes & Docker controls,
+    /// clears WAL, and stops `nettop`.
     pub fn shutdown(&self) {
+        if self.shutdown_once.swap(true, Ordering::SeqCst) {
+            return;
+        }
         self.monitor_shutdown.store(true, Ordering::Relaxed);
+        self.restore_all_controls();
         self.net_rates.stop();
     }
 }
 
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Strict authentication, Host, and Origin guard for `/_monitor/*` HTTP admin endpoints.
+async fn monitor_admin_guard(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let listen_addr = state.actual_listen_addr();
+    let Some(port) = extract_port_from_addr(&listen_addr) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Forbidden host header" })),
+        )
+            .into_response();
+    };
+
+    // 1. Strict Host header check (DNS-rebinding defense)
+    let allowed_hosts = [
+        format!("127.0.0.1:{}", port),
+        format!("localhost:{}", port),
+        format!("[::1]:{}", port),
+    ];
+    let host_ok = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let lower = s.trim().to_ascii_lowercase();
+            allowed_hosts.contains(&lower)
+        })
+        .unwrap_or(false);
+
+    if !host_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Forbidden host header" })),
+        )
+            .into_response();
+    }
+
+    // 2. Strict Origin check when Origin header is present (CSRF defense)
+    if let Some(origin_hdr) = req.headers().get(axum::http::header::ORIGIN) {
+        let allowed_origins = [
+            "http://localhost:1420".to_string(),
+            "http://127.0.0.1:1420".to_string(),
+            "tauri://localhost".to_string(),
+            "http://tauri.localhost".to_string(),
+            format!("http://127.0.0.1:{}", port),
+            format!("http://localhost:{}", port),
+        ];
+        let origin_ok = origin_hdr
+            .to_str()
+            .ok()
+            .map(|s| {
+                let lower = s.trim().to_ascii_lowercase();
+                allowed_origins.contains(&lower)
+            })
+            .unwrap_or(false);
+        if !origin_ok {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Forbidden origin header" })),
+            )
+                .into_response();
+        }
+    }
+
+    // 3. Constant-time Bearer or X-Lucent-Token check (NEVER query params)
+    let provided_token = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            let (scheme, rest) = trimmed.split_once(' ')?;
+            if scheme.eq_ignore_ascii_case("bearer") {
+                Some(rest.trim())
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            req.headers()
+                .get("x-lucent-token")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim())
+        });
+
+    let authorized = provided_token
+        .map(|tok| constant_time_token_eq(tok, state.monitor_token()))
+        .unwrap_or(false);
+
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                axum::http::header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"lucent-monitor\""),
+            )],
+            Json(serde_json::json!({
+                "error": "Unauthorized: valid Bearer or X-Lucent-Token required"
+            })),
+        )
+            .into_response();
+    }
+
+    next.run(req).await
+}
+
 /// Build the Axum router:
-/// - Management endpoints strictly under `/_monitor/*` (including SSE `GET /_monitor/events`)
-/// - Transparent pass-through proxy routes under `/p/:slug/*rest`, `/v1/*rest`, `/api/*rest`
+/// - Management endpoints strictly under `/_monitor/*` (mounted ONLY when `state.is_http_admin_enabled()`,
+///   guarded by strict Host/Origin/Bearer auth and 256 KiB body limit)
+/// - Transparent pass-through proxy routes under `/p/:slug`, `/p/:slug/*rest`, `/v1/*rest`, `/api/*rest`
+///   with configurable `DefaultBodyLimit::max(max_proxy_body_bytes())` (64 MiB default)
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let allowed_origins = [
+    let port = extract_port_from_addr(&state.actual_listen_addr()).unwrap_or(GATEWAY_LISTEN_PORT);
+    let mut allowed_origins = vec![
         HeaderValue::from_static("http://localhost:1420"),
         HeaderValue::from_static("http://127.0.0.1:1420"),
-        HeaderValue::from_static("http://localhost:3425"),
-        HeaderValue::from_static("http://127.0.0.1:3425"),
         HeaderValue::from_static("tauri://localhost"),
         HeaderValue::from_static("http://tauri.localhost"),
     ];
+    if let Ok(v) = HeaderValue::from_str(&format!("http://127.0.0.1:{}", port)) {
+        allowed_origins.push(v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("http://localhost:{}", port)) {
+        allowed_origins.push(v);
+    }
 
     let cors = CorsLayer::new()
-        .allow_origin(allowed_origins)
+        .allow_origin(AllowOrigin::list(allowed_origins))
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -533,34 +1056,49 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             axum::http::header::CONTENT_TYPE,
             axum::http::header::AUTHORIZATION,
             axum::http::header::ACCEPT,
+            HeaderName::from_static("x-lucent-token"),
             HeaderName::from_static("x-api-key"),
             HeaderName::from_static("anthropic-version"),
             HeaderName::from_static("anthropic-beta"),
             HeaderName::from_static("x-provider"),
-            HeaderName::from_static("x-target-upstream"),
             HeaderName::from_static("http-referer"),
             HeaderName::from_static("x-title"),
         ]);
 
-    Router::new()
-        .route("/_monitor/snapshot", get(monitor_snapshot))
-        .route("/_monitor/events", get(monitor_events_sse))
-        .route("/_monitor/providers", post(monitor_upsert_provider))
-        .route("/_monitor/providers/:slug", delete(monitor_delete_provider))
-        .route(
-            "/_monitor/providers/:slug/default",
-            post(monitor_set_default_provider),
-        )
-        .route("/_monitor/process/stop", post(monitor_stop_process))
-        .route("/_monitor/traffic/clear", post(monitor_clear_traffic))
-        .route("/_monitor/hop/control", post(monitor_control_chain_hop))
-        .route("/_monitor/fuse/config", post(monitor_set_burst_fuse))
+    let proxy_router = Router::new()
         .route("/p/:slug", any(proxy_by_slug_root))
         .route("/p/:slug/*rest", any(proxy_by_slug))
         .route("/v1/*rest", any(proxy_default_v1))
         .route("/api/*rest", any(proxy_default_api))
-        .layer(cors)
-        .with_state(state)
+        .layer(DefaultBodyLimit::max(max_proxy_body_bytes()));
+
+    let mut router = proxy_router;
+
+    if state.is_http_admin_enabled() {
+        let admin_router = Router::new()
+            .route("/_monitor/snapshot", get(monitor_snapshot))
+            .route("/_monitor/events", get(monitor_events_sse))
+            .route("/_monitor/providers", post(monitor_upsert_provider))
+            .route("/_monitor/providers/:slug", delete(monitor_delete_provider))
+            .route(
+                "/_monitor/providers/:slug/default",
+                post(monitor_set_default_provider),
+            )
+            .route("/_monitor/process/stop", post(monitor_stop_process))
+            .route("/_monitor/traffic/clear", post(monitor_clear_traffic))
+            .route("/_monitor/hop/control", post(monitor_control_chain_hop))
+            .route("/_monitor/fuse/config", post(monitor_set_burst_fuse))
+            .route("/_monitor/docker/probe", post(monitor_probe_docker))
+            .layer(DefaultBodyLimit::max(ADMIN_MAX_BODY_BYTES))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                monitor_admin_guard,
+            ));
+
+        router = router.merge(admin_router);
+    }
+
+    router.layer(cors).with_state(state)
 }
 
 /// Bind strictly on loopback `127.0.0.1`, trying `start_port..=max_port` on `AddrInUse`.
@@ -573,7 +1111,7 @@ pub async fn bind_loopback_with_fallback(
         let addr = SocketAddr::new(IpAddr::V4(GATEWAY_LISTEN_HOST), port);
         assert!(
             addr.ip().is_loopback(),
-            "AI Monitor router MUST bind strictly to loopback 127.0.0.1"
+            "Lucent router MUST bind strictly to loopback 127.0.0.1"
         );
         match TcpListener::bind(addr).await {
             Ok(listener) => {
@@ -603,11 +1141,19 @@ pub async fn bind_loopback_with_fallback(
 pub async fn start_gateway_server(state: Arc<AppState>) -> std::io::Result<()> {
     let (listener, bound_addr) =
         bind_loopback_with_fallback(GATEWAY_LISTEN_PORT, GATEWAY_FALLBACK_MAX_PORT).await?;
-    state.set_listen_addr(bound_addr.to_string());
-    tracing::info!("AI Monitor local router listening on http://{}", bound_addr);
+    state.on_listen_addr_bound(bound_addr);
+    tracing::info!(
+        "Lucent local router listening on http://{} (http_admin={})",
+        bound_addr,
+        state.is_http_admin_enabled()
+    );
 
     let app = build_router(state);
-    axum::serve(listener, app).await
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 // ---------------- /_monitor/* Management & SSE Handlers ----------------
@@ -693,7 +1239,12 @@ async fn monitor_stop_process(
         .os_probe
         .set_process_stopped(payload.pid, payload.stopped)
     {
-        Ok(()) => Ok(Json(state.broadcast_now())),
+        Ok(()) => {
+            if !payload.stopped {
+                state.clear_auto_frozen_for_pid(payload.pid);
+            }
+            Ok(Json(state.broadcast_now()))
+        }
         Err(err) => Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err })),
@@ -723,35 +1274,68 @@ async fn monitor_set_burst_fuse(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<BurstFuseConfigPayload>,
 ) -> Json<MonitorSnapshot> {
-    Json(state.set_burst_fuse_config(payload.threshold_mb, payload.auto_freeze))
+    Json(state.set_burst_fuse_config(
+        payload.threshold_mb,
+        payload.auto_freeze,
+        payload.auto_resume_secs,
+    ))
+}
+
+async fn monitor_probe_docker(
+    State(state): State<Arc<AppState>>,
+    payload: Option<Json<DockerProbePayload>>,
+) -> Result<Json<MonitorSnapshot>, (StatusCode, Json<serde_json::Value>)> {
+    let container_ids = payload.and_then(|Json(p)| p.container_ids);
+    let state_clone = state.clone();
+    let res = tokio::task::spawn_blocking(move || state_clone.probe_docker_connections(container_ids))
+        .await
+        .map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Docker probe task failed: {}", err) })),
+            )
+        })?;
+
+    match res {
+        Ok(snap) => Ok(Json(snap)),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )),
+    }
 }
 
 // ---------------- Transparent Pass-Through Proxy Handlers ----------------
 
 async fn proxy_by_slug_root(
     State(state): State<Arc<AppState>>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
     Path(slug): Path<String>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy_slug_inner(state, &slug, "", method, uri, headers, body).await
+    proxy_slug_inner(state, peer_addr, &slug, "", method, uri, headers, body).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_by_slug(
     State(state): State<Arc<AppState>>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
     Path((slug, rest)): Path<(String, String)>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy_slug_inner(state, &slug, &rest, method, uri, headers, body).await
+    proxy_slug_inner(state, peer_addr, &slug, &rest, method, uri, headers, body).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_slug_inner(
     state: Arc<AppState>,
+    peer_addr: Option<SocketAddr>,
     slug: &str,
     rest: &str,
     method: Method,
@@ -779,6 +1363,7 @@ async fn proxy_slug_inner(
 
     forward_transparent(
         state,
+        peer_addr,
         &provider.slug,
         &provider.name,
         provider.block_on_secret,
@@ -793,6 +1378,7 @@ async fn proxy_slug_inner(
 
 async fn proxy_default_v1(
     State(state): State<Arc<AppState>>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
     Path(rest): Path<String>,
     method: Method,
     uri: Uri,
@@ -800,11 +1386,12 @@ async fn proxy_default_v1(
     body: Bytes,
 ) -> Response {
     let full_rest = format!("v1/{}", rest.trim_start_matches('/'));
-    proxy_default_inner(state, &full_rest, method, uri, headers, body).await
+    proxy_default_inner(state, peer_addr, &full_rest, method, uri, headers, body).await
 }
 
 async fn proxy_default_api(
     State(state): State<Arc<AppState>>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
     Path(rest): Path<String>,
     method: Method,
     uri: Uri,
@@ -812,11 +1399,13 @@ async fn proxy_default_api(
     body: Bytes,
 ) -> Response {
     let full_rest = format!("api/{}", rest.trim_start_matches('/'));
-    proxy_default_inner(state, &full_rest, method, uri, headers, body).await
+    proxy_default_inner(state, peer_addr, &full_rest, method, uri, headers, body).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_default_inner(
     state: Arc<AppState>,
+    peer_addr: Option<SocketAddr>,
     full_rest: &str,
     method: Method,
     uri: Uri,
@@ -825,46 +1414,51 @@ async fn proxy_default_inner(
 ) -> Response {
     let display_path = format!("/{}", full_rest);
 
-    if let Some(target_override) = headers
-        .get("x-target-upstream")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim())
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-    {
-        let target_url = build_target_url(target_override, full_rest, uri.query());
-        return forward_transparent(
-            state,
-            "custom-header",
-            "Custom Upstream",
-            false,
-            &target_url,
-            &display_path,
-            method,
-            headers,
-            body,
-        )
-        .await;
-    }
-
-    let provider = headers
-        .get("x-provider")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|slug| state.providers.find_by_slug(slug))
-        .or_else(|| state.providers.default_provider());
-
-    let Some(provider) = provider else {
+    // Reject arbitrary upstream forwarding header (SSRF / open-relay defense)
+    if headers.contains_key("x-target-upstream") {
         return (
-            StatusCode::BAD_GATEWAY,
+            StatusCode::FORBIDDEN,
             Json(serde_json::json!({
-                "error": "No enabled default provider configured"
+                "error": "x-target-upstream is disabled; register a provider in Lucent instead"
             })),
         )
             .into_response();
+    }
+
+    // Strict x-provider resolution: never fall back silently when x-provider is explicitly supplied
+    let provider = if let Some(raw_slug) = headers.get("x-provider") {
+        let slug = raw_slug.to_str().unwrap_or("").trim();
+        match state.providers.find_by_slug(slug) {
+            Some(p) => p,
+            None => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({
+                        "error": format!("Unknown or disabled provider slug in x-provider: {}", slug)
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        match state.providers.default_provider() {
+            Some(p) => p,
+            None => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "error": "No enabled default provider configured"
+                    })),
+                )
+                    .into_response();
+            }
+        }
     };
 
     let target_url = build_target_url(&provider.upstream_url, full_rest, uri.query());
     forward_transparent(
         state,
+        peer_addr,
         &provider.slug,
         &provider.name,
         provider.block_on_secret,
@@ -880,6 +1474,7 @@ async fn proxy_default_inner(
 #[allow(clippy::too_many_arguments)]
 async fn forward_transparent(
     state: Arc<AppState>,
+    peer_addr: Option<SocketAddr>,
     provider_slug: &str,
     provider_name: &str,
     block_on_secret: bool,
@@ -889,10 +1484,56 @@ async fn forward_transparent(
     incoming_headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // Self-loop protection: reject direct loop to our bound listen address or matching instance guard
+    let current_listen = state.actual_listen_addr();
+    if is_self_loop_url(target_url, &current_listen) {
+        return (
+            StatusCode::LOOP_DETECTED,
+            Json(serde_json::json!({
+                "error": format!("Refusing self-loop request to Lucent router ({})", current_listen),
+                "provider": provider_slug
+            })),
+        )
+            .into_response();
+    }
+
+    if let Some(guard_val) = incoming_headers
+        .get("x-lucent-loop-guard")
+        .and_then(|v| v.to_str().ok())
+    {
+        if guard_val.trim() == state.instance_id {
+            return (
+                StatusCode::LOOP_DETECTED,
+                Json(serde_json::json!({
+                    "error": "Loop detected via x-lucent-loop-guard",
+                    "provider": provider_slug
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(peer) = peer_addr {
+        state.record_peer_route(
+            peer,
+            PeerRouteInfo {
+                provider_slug: provider_slug.to_string(),
+                provider_name: provider_name.to_string(),
+                upstream_host: extract_host_from_url(target_url),
+            },
+        );
+    }
+
     let started = Instant::now();
     let req_bytes = body.len() as u64;
-    let model = extract_model_name(&body);
-    let flags = inspect_payload_flags(&body);
+    let (model, flags) = if body.len() > 1024 * 1024 {
+        let body_clone = body.clone();
+        tokio::task::spawn_blocking(move || inspect_payload_all(&body_clone))
+            .await
+            .unwrap_or_else(|_| (None, Vec::new()))
+    } else {
+        inspect_payload_all(&body)
+    };
     let record_id = state.traffic.next_id();
 
     // Dynamic router target/host 403 block (from control_chain_hop `routerBlockTarget` / `blockWholePipeline`)
@@ -992,10 +1633,16 @@ async fn forward_transparent(
                 | "transfer-encoding"
                 | "x-provider"
                 | "x-target-upstream"
+                | "x-lucent-loop-guard"
         ) {
             continue;
         }
         builder = builder.header(name.as_str(), value.as_bytes());
+    }
+
+    // Attach loop-guard header ONLY for loopback/local upstreams (never leak to public internet)
+    if is_local_target_url(target_url) {
+        builder = builder.header("x-lucent-loop-guard", &state.instance_id);
     }
 
     if !body.is_empty() {
@@ -1117,4 +1764,291 @@ fn build_target_url(base: &str, rest: &str, query: Option<&str>) -> String {
         }
     }
     url
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monitor::{ChainHop, PipelineBlock};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn test_http_admin_disabled_returns_404_and_auth_guards_enforce_host_origin_bearer() {
+        // 1. Disabled by default when http_admin = false -> 404
+        let disabled_state = Arc::new(AppState::for_test_with_http_admin(false));
+        let disabled_app = build_router(disabled_state.clone());
+        let req = axum::http::Request::builder()
+            .method(Method::GET)
+            .uri("/_monitor/snapshot")
+            .header("host", LISTEN_ADDR)
+            .header(
+                "authorization",
+                format!("Bearer {}", disabled_state.monitor_token()),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = disabled_app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 2. Enabled -> checks Host, Origin, and Bearer / X-Lucent-Token (never query params)
+        let state = Arc::new(AppState::for_test_with_http_admin(true));
+        let app = build_router(state.clone());
+        let token = state.monitor_token().to_string();
+
+        // Missing Host -> 403
+        let r_no_host = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/_monitor/snapshot")
+                    .header("authorization", format!("Bearer {}", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_no_host.status(), StatusCode::FORBIDDEN);
+
+        // Evil Host (DNS rebinding) -> 403
+        let r_bad_host = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/_monitor/snapshot")
+                    .header("host", "evil.example:3425")
+                    .header("authorization", format!("Bearer {}", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_host.status(), StatusCode::FORBIDDEN);
+
+        // Evil Origin -> 403
+        let r_bad_origin = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/_monitor/snapshot")
+                    .header("host", LISTEN_ADDR)
+                    .header("origin", "https://evil.example")
+                    .header("authorization", format!("Bearer {}", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // Query param token only -> 401 + WWW-Authenticate
+        let r_query = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/_monitor/snapshot?token={}", token))
+                    .header("host", LISTEN_ADDR)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_query.status(), StatusCode::UNAUTHORIZED);
+        assert!(r_query.headers().contains_key("www-authenticate"));
+
+        // Valid Host + Origin + Bearer -> 200
+        let r_ok = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/_monitor/snapshot")
+                    .header("host", LISTEN_ADDR)
+                    .header("origin", "http://localhost:1420")
+                    .header("authorization", format!("Bearer {}", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+
+        // Valid Host + X-Lucent-Token -> 200
+        let r_hdr = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/_monitor/snapshot")
+                    .header("host", "localhost:3425")
+                    .header("x-lucent-token", token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_hdr.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_x_target_upstream_forbidden_strict_x_provider_and_loop_guard_508() {
+        let state = Arc::new(AppState::for_test());
+        let app = build_router(state.clone());
+
+        // x-target-upstream -> 403
+        let r_ssrf = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header("x-target-upstream", "http://169.254.169.254")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ssrf.status(), StatusCode::FORBIDDEN);
+
+        // Unknown x-provider -> 404 (no fallback to default)
+        let r_unknown = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header("x-provider", "nonexistent-slug")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unknown.status(), StatusCode::NOT_FOUND);
+
+        // Matching x-lucent-loop-guard -> 508 Loop Detected
+        let r_loop = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/p/openai/v1/chat/completions")
+                    .header("x-lucent-loop-guard", state.instance_id())
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_loop.status(), StatusCode::LOOP_DETECTED);
+    }
+
+    #[test]
+    fn test_select_auto_freeze_pid_picks_highest_tx_non_stopped() {
+        let make_proc = |pid, gid: &str, stopped, tx, conns, total_tx| ProcessNode {
+            pid,
+            ppid: 1,
+            app_group_id: gid.to_string(),
+            name: format!("proc-{}", pid),
+            cmd_summary: String::new(),
+            active_conn_count: conns,
+            routed_conn_count: 0,
+            direct_conn_count: conns,
+            stopped,
+            tx_bytes_per_sec: tx,
+            rx_bytes_per_sec: 0,
+            total_tx_bytes: total_tx,
+            total_rx_bytes: 0,
+            cpu_usage_pct: 0.0,
+            memory_mb: 10.0,
+        };
+
+        let procs = vec![
+            make_proc(10, "app:cursor", false, 0, 5, 9999),
+            make_proc(11, "app:cursor", true, 50_000, 5, 9999),
+            make_proc(12, "app:cursor", false, 2_000, 1, 5_000),
+            make_proc(13, "app:cursor", false, 8_000, 2, 10_000),
+            make_proc(14, "app:other", false, 99_000, 3, 99_000),
+        ];
+
+        assert_eq!(select_auto_freeze_pid("app:cursor", &procs), Some(13));
+        assert_eq!(select_auto_freeze_pid("app:idle", &procs), None);
+    }
+
+    #[test]
+    fn test_block_whole_pipeline_uses_actual_router_target_not_default_provider() {
+        let state = AppState::for_test();
+        let group = AppGroupNode {
+            id: "app:claude".to_string(),
+            name: "Claude".to_string(),
+            pids: vec![1234],
+            primary_via: TransportVia::Router,
+            primary_target: "OpenRouter".to_string(),
+            extra_target_count: 0,
+            active_conn_count: 1,
+            routed_req_count: 1,
+            tx_bytes_per_sec: 0,
+            rx_bytes_per_sec: 0,
+            total_tx_bytes: 0,
+            total_rx_bytes: 0,
+            cpu_usage_pct: 0.0,
+            memory_mb: 0.0,
+            any_stopped: false,
+            is_docker_stack: false,
+            chain_summary: vec!["Router :3425".to_string()],
+            has_chained_block: true,
+            pipeline_blocks: vec![PipelineBlock {
+                id: "pipe:app:claude:1234:1".to_string(),
+                app_group_id: "app:claude".to_string(),
+                summary_chain: vec!["Router :3425".to_string()],
+                has_docker_hop: false,
+                hop_count: 2,
+                final_target: "OpenRouter".to_string(),
+                active_conn_count: 1,
+                blocked: false,
+                hops: vec![
+                    ChainHop {
+                        id: "pid:1234".to_string(),
+                        kind: HopKind::HostProcess,
+                        label: "claude".to_string(),
+                        detail: "PID 1234".to_string(),
+                        pid: Some(1234),
+                        container_id: None,
+                        container_network: None,
+                        listen_port: None,
+                        tx_bytes_per_sec: 0,
+                        rx_bytes_per_sec: 0,
+                        blocked_or_paused: false,
+                        network_disconnected: false,
+                        probe_env_hint: None,
+                        router_target: None,
+                    },
+                    ChainHop {
+                        id: "router:3425".to_string(),
+                        kind: HopKind::LocalRouter,
+                        label: "Local Router (:3425)".to_string(),
+                        detail: "127.0.0.1:3425 · /p/openrouter".to_string(),
+                        pid: None,
+                        container_id: None,
+                        container_network: None,
+                        listen_port: Some(3425),
+                        tx_bytes_per_sec: 0,
+                        rx_bytes_per_sec: 0,
+                        blocked_or_paused: false,
+                        network_disconnected: false,
+                        probe_env_hint: None,
+                        router_target: Some("openrouter".to_string()),
+                    },
+                ],
+            }],
+            burst_tx_bytes_10s: 0,
+            burst_alert: false,
+            auto_resume_remaining_secs: None,
+        };
+        state.inject_cached_os_for_test(vec![group], vec![]);
+
+        let snap = state
+            .control_chain_hop(ChainHopAction {
+                kind: ChainHopActionKind::BlockWholePipeline,
+                target_id: "pipe:app:claude:1234:1".to_string(),
+                app_group_id: Some("app:claude".to_string()),
+                enable: true,
+            })
+            .expect("block whole pipeline should block actual router_target");
+        assert!(snap.blocked_targets.contains(&"openrouter".to_string()));
+        assert!(!snap.blocked_targets.contains(&"anthropic".to_string()));
+    }
 }

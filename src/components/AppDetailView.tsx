@@ -22,9 +22,11 @@ interface AppDetailViewProps {
   inFlightCount: number;
   busyPid: number | null;
   busyActionKey: string | null;
+  probingDocker: boolean;
   onBack: () => void;
   onToggleProcessStop: (pid: number, stopped: boolean) => void;
   onControlHop: (action: ChainHopAction) => Promise<void>;
+  onProbeDocker: (containerIds?: string[]) => Promise<void>;
   onClearTraffic: () => Promise<void>;
 }
 
@@ -73,9 +75,11 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
   inFlightCount,
   busyPid,
   busyActionKey,
+  probingDocker,
   onBack,
   onToggleProcessStop,
   onControlHop,
+  onProbeDocker,
   onClearTraffic,
 }) => {
   const [filter, setFilter] = useState<FlowFilter | null>(null);
@@ -146,6 +150,80 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
   const defaultProvider =
     providers.find((p) => p.isDefault) ?? providers[0] ?? null;
 
+  const hasDockerContext =
+    app.isDockerStack || app.pipelineBlocks.some((b) => b.hasDockerHop);
+
+  const dockerContainerIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const block of app.pipelineBlocks) {
+      for (const hop of block.hops) {
+        if (hop.containerId) {
+          ids.add(hop.containerId);
+        }
+      }
+    }
+    return Array.from(ids);
+  }, [app.pipelineBlocks]);
+
+  const hasAutoResumeCountdown =
+    app.autoResumeRemainingSecs != null && app.autoResumeRemainingSecs > 0;
+  const primaryBlock = app.pipelineBlocks[0] ?? null;
+  const restoreActionKey = primaryBlock
+    ? `blockWholePipeline:${primaryBlock.id}`
+    : app.pids[0] !== undefined
+      ? `processStop:${app.pids[0]}`
+      : "";
+  const isRestoreBusy =
+    restoreActionKey !== "" && busyActionKey === restoreActionKey;
+
+  const handleImmediateRestore = () => {
+    if (primaryBlock?.blocked) {
+      void onControlHop({
+        kind: "blockWholePipeline",
+        targetId: primaryBlock.id,
+        appGroupId: app.id,
+        enable: false,
+      });
+      return;
+    }
+    const pausedDockerHop = app.pipelineBlocks
+      .flatMap((b) => b.hops)
+      .find(
+        (h) =>
+          h.kind === "dockerContainer" && h.blockedOrPaused && h.containerId
+      );
+    if (pausedDockerHop?.containerId) {
+      void onControlHop({
+        kind: "dockerPause",
+        targetId: pausedDockerHop.containerId,
+        appGroupId: app.id,
+        enable: false,
+      });
+      return;
+    }
+    const stoppedPid =
+      appProcesses.find((p) => p.stopped)?.pid ??
+      app.pipelineBlocks
+        .flatMap((b) => b.hops)
+        .find((h) => h.blockedOrPaused && h.pid !== null)?.pid ??
+      app.pids[0];
+    if (stoppedPid !== undefined && stoppedPid !== null) {
+      void onControlHop({
+        kind: "processStop",
+        targetId: String(stoppedPid),
+        appGroupId: app.id,
+        enable: false,
+      });
+    } else if (primaryBlock) {
+      void onControlHop({
+        kind: "blockWholePipeline",
+        targetId: primaryBlock.id,
+        appGroupId: app.id,
+        enable: false,
+      });
+    }
+  };
+
   return (
     <div className="flex flex-col gap-3">
       {/* Level-2 Header Bar */}
@@ -159,13 +237,47 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
             ← 返回总览
           </button>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-[16px] font-bold tracking-tight text-[#0F172A]">
               {app.name}
             </h1>
             <span className="font-mono-tabular rounded bg-[#F1F5F9] px-2 py-0.5 text-[11px] font-semibold text-[#475569]">
               {app.pids.length} {app.pids.length === 1 ? "task" : "tasks"}
             </span>
+
+            {hasAutoResumeCountdown && (
+              <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 py-0.5 pr-1 pl-2.5 text-[11px] font-bold text-amber-800 ring-1 ring-amber-200">
+                <span className="font-mono-tabular">
+                  自动冻结 · {app.autoResumeRemainingSecs}s 后恢复
+                </span>
+                <button
+                  type="button"
+                  disabled={isRestoreBusy}
+                  onClick={handleImmediateRestore}
+                  className="rounded-full border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 disabled:opacity-50"
+                >
+                  {isRestoreBusy ? "..." : "立即恢复"}
+                </button>
+              </div>
+            )}
+
+            {hasDockerContext && (
+              <button
+                type="button"
+                disabled={probingDocker}
+                onClick={() =>
+                  void onProbeDocker(
+                    dockerContainerIds.length > 0
+                      ? dockerContainerIds
+                      : undefined
+                  )
+                }
+                title="按需执行一次容器 /proc/net/tcp 连接探测（平时不在后台轮询 docker exec）"
+                className="rounded-md border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11.5px] font-semibold text-sky-700 transition-colors hover:border-sky-300 hover:bg-sky-100 disabled:opacity-50"
+              >
+                {probingDocker ? "探测中..." : "探测容器连接"}
+              </button>
+            )}
           </div>
         </div>
 

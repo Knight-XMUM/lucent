@@ -4,6 +4,7 @@ import type {
   RoutingProvider,
   UpsertProviderInput,
 } from "../types/monitor";
+import { ConfirmActionDialog } from "./ConfirmActionDialog";
 
 interface ProvidersViewProps {
   listenAddr: string;
@@ -37,6 +38,9 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<RoutingProvider | null>(
+    null
+  );
 
   const [slug, setSlug] = useState("");
   const [name, setName] = useState("");
@@ -119,12 +123,15 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
     }
   };
 
-  const handleDelete = async (targetSlug: string) => {
+  const handleConfirmDelete = async () => {
+    if (!pendingDelete) return;
+    const targetSlug = pendingDelete.slug;
     setBusySlug(targetSlug);
     try {
       await onDeleteProvider(targetSlug);
     } finally {
       setBusySlug(null);
+      setPendingDelete(null);
     }
   };
 
@@ -343,7 +350,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() => void handleDelete(p.slug)}
+                      onClick={() => setPendingDelete(p)}
                       className="text-[11.5px] font-medium text-[#64748B] hover:text-red-600 disabled:opacity-50"
                     >
                       删除
@@ -355,6 +362,30 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
           </tbody>
         </table>
       </div>
+
+      <ConfirmActionDialog
+        open={pendingDelete !== null}
+        title="确认删除 Provider？"
+        description="删除后该本地路由将立即失效，指向此路径的客户端请求将无法继续转发。"
+        details={
+          pendingDelete
+            ? [
+                { label: "Provider 名称", value: pendingDelete.name },
+                { label: "Slug", value: pendingDelete.slug, mono: true },
+                {
+                  label: "Upstream URL",
+                  value: pendingDelete.upstreamUrl,
+                  mono: true,
+                },
+              ]
+            : undefined
+        }
+        confirmLabel="确认删除"
+        tone="danger"
+        busy={pendingDelete !== null && busySlug === pendingDelete.slug}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setPendingDelete(null)}
+      />
     </section>
   );
 };

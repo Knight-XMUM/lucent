@@ -1,18 +1,33 @@
+pub mod cmd_timeout;
+pub mod controls;
 pub mod docker_probe;
 pub mod net_rates;
 pub mod os_probe;
 pub mod providers;
 
-use regex::Regex;
+use regex::bytes::Regex as BytesRegex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const LISTEN_ADDR: &str = "127.0.0.1:3425";
+pub const DEFAULT_AUTO_RESUME_SECS: u64 = 30;
 const MAX_TRAFFIC_RECORDS: usize = 50;
 const LARGE_PAYLOAD_THRESHOLD_BYTES: usize = 1024 * 1024; // 1 MB
+
+fn default_auto_resume_secs() -> u64 {
+    DEFAULT_AUTO_RESUME_SECS
+}
+
+#[derive(Debug, Clone)]
+pub struct PeerRouteInfo {
+    pub provider_slug: String,
+    pub provider_name: String,
+    pub upstream_host: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +140,8 @@ pub struct ChainHop {
     pub blocked_or_paused: bool,
     pub network_disconnected: bool,
     pub probe_env_hint: Option<String>,
+    #[serde(default)]
+    pub router_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +201,8 @@ pub struct AppGroupNode {
     pub pipeline_blocks: Vec<PipelineBlock>,
     pub burst_tx_bytes_10s: u64,
     pub burst_alert: bool,
+    #[serde(default)]
+    pub auto_resume_remaining_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +246,8 @@ pub struct MonitorSnapshot {
     pub blocked_targets: Vec<String>,
     pub burst_threshold_mb: u64,
     pub auto_freeze_on_burst: bool,
+    #[serde(default = "default_auto_resume_secs")]
+    pub auto_resume_secs: u64,
     pub app_groups: Vec<AppGroupNode>,
     pub interface_stats: Vec<NetworkInterfaceStat>,
     pub processes: Vec<ProcessNode>,
@@ -236,13 +257,21 @@ pub struct MonitorSnapshot {
     pub providers: Vec<RoutingProvider>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoFrozenTarget {
+    Process(u32),
+    Container(String),
+}
+
 /// Rolling 10-second TX burst-upload tracker & optional auto-fuse policy.
 #[derive(Debug)]
 pub struct BurstTracker {
     pub threshold_mb: u64,
     pub auto_freeze: bool,
+    pub auto_resume_secs: u64,
     windows: HashMap<String, VecDeque<(Instant, u64)>>,
     auto_frozen_groups: HashSet<String>,
+    auto_frozen_deadlines: HashMap<String, (AutoFrozenTarget, Instant)>,
 }
 
 impl Default for BurstTracker {
@@ -256,8 +285,10 @@ impl BurstTracker {
         Self {
             threshold_mb: 10,
             auto_freeze: false,
+            auto_resume_secs: DEFAULT_AUTO_RESUME_SECS,
             windows: HashMap::new(),
             auto_frozen_groups: HashSet::new(),
+            auto_frozen_deadlines: HashMap::new(),
         }
     }
 
@@ -269,8 +300,67 @@ impl BurstTracker {
         }
     }
 
+    pub fn set_auto_resume_secs(&mut self, secs: u64) {
+        self.auto_resume_secs = secs;
+        if secs == 0 {
+            self.auto_frozen_deadlines.clear();
+        }
+    }
+
+    pub fn register_auto_frozen_target(
+        &mut self,
+        group_id: &str,
+        target: AutoFrozenTarget,
+        now: Instant,
+    ) {
+        self.auto_frozen_groups.insert(group_id.to_string());
+        if self.auto_resume_secs > 0 {
+            let deadline = now + Duration::from_secs(self.auto_resume_secs);
+            self.auto_frozen_deadlines
+                .insert(group_id.to_string(), (target, deadline));
+        } else {
+            self.auto_frozen_deadlines.remove(group_id);
+        }
+    }
+
+    pub fn take_due_auto_resumes(&mut self, now: Instant) -> Vec<(String, AutoFrozenTarget)> {
+        let mut due_keys: Vec<String> = self
+            .auto_frozen_deadlines
+            .iter()
+            .filter_map(|(gid, (_, deadline))| {
+                if now >= *deadline {
+                    Some(gid.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        due_keys.sort();
+
+        let mut due = Vec::with_capacity(due_keys.len());
+        for gid in due_keys {
+            if let Some((target, _)) = self.auto_frozen_deadlines.remove(&gid) {
+                self.windows.remove(&gid);
+                self.auto_frozen_groups.remove(&gid);
+                due.push((gid, target));
+            }
+        }
+        due
+    }
+
+    pub fn remaining_auto_resume_secs(&self, group_id: &str, now: Instant) -> Option<u64> {
+        let (_, deadline) = self.auto_frozen_deadlines.get(group_id)?;
+        if now >= *deadline {
+            Some(0)
+        } else {
+            let rem_ms = deadline.duration_since(now).as_millis() as u64;
+            Some(rem_ms.div_ceil(1000))
+        }
+    }
+
     pub fn clear_auto_frozen(&mut self, group_id: &str) {
         self.auto_frozen_groups.remove(group_id);
+        self.auto_frozen_deadlines.remove(group_id);
     }
 
     /// Record a 1-second TX byte delta for `group_id` at `now`.
@@ -440,28 +530,205 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-static RE_PEM_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").expect("valid pem regex")
+static RE_PEM_PRIVATE_KEY: LazyLock<BytesRegex> = LazyLock::new(|| {
+    BytesRegex::new(r"(?-u)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").expect("valid pem regex")
 });
 
-static RE_HEX_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:private[_\-\s]?key|priv[_\-]?key|secret[_\-\s]?key|wallet[_\-\s]?key|mnemonic)\s*[:=]\s*['\x22]?(?:0x)?[0-9a-f]{64}")
+static RE_HEX_PRIVATE_KEY: LazyLock<BytesRegex> = LazyLock::new(|| {
+    BytesRegex::new(r"(?i-u)(?:private[_\-\s]?key|priv[_\-]?key|secret[_\-\s]?key|wallet[_\-\s]?key|mnemonic)\s*[:=]\s*['\x22]?(?:0x)?[0-9a-f]{64}")
         .expect("valid hex private key regex")
 });
 
-static RE_ENV_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|AWS_SECRET_ACCESS_KEY|DATABASE_URL|PRIVATE_KEY)\s*=\s*\S{8,}")
+static RE_ENV_SECRET: LazyLock<BytesRegex> = LazyLock::new(|| {
+    BytesRegex::new(r"(?m-u)(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|AWS_SECRET_ACCESS_KEY|DATABASE_URL|PRIVATE_KEY)\s*=\s*\S{8,}")
         .expect("valid env secret regex")
 });
 
-static RE_SESSION_LOG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:"|\b)(session_log|session_logs|transcript_upload|workspace_snapshot|repo_wiki_snapshot)(?:"|\b)"#)
-        .expect("valid session log regex")
-});
+const SESSION_LOG_KEY_PATTERNS: &[&str] = &[
+    "session_log",
+    "session_logs",
+    "transcript_upload",
+    "workspace_snapshot",
+    "repo_wiki_snapshot",
+];
 
-/// Read-only fast inspection of outbound request body.
+fn is_session_log_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    SESSION_LOG_KEY_PATTERNS
+        .iter()
+        .any(|pat| lower.contains(pat))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TopLevelJsonInfo {
+    pub model: Option<String>,
+    pub has_session_log_field: bool,
+}
+
+struct CowKey<'de>(Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for CowKey<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CowKeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for CowKeyVisitor {
+            type Value = CowKey<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object key string")
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(CowKey(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(CowKey(Cow::Owned(v.to_string())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(CowKey(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(CowKeyVisitor)
+    }
+}
+
+/// Zero-DOM deserializer for `"model"`: captures trimmed non-empty strings and skips any other JSON value in O(1) heap.
+struct MaybeModelString(Option<String>);
+
+impl<'de> Deserialize<'de> for MaybeModelString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MaybeModelVisitor;
+        impl<'de> serde::de::Visitor<'de> for MaybeModelVisitor {
+            type Value = MaybeModelString;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    Ok(MaybeModelString(None))
+                } else {
+                    Ok(MaybeModelString(Some(trimmed.to_string())))
+                }
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                self.visit_str(&v)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MaybeModelString(None))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MaybeModelString(None))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MaybeModelString(None))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MaybeModelString(None))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MaybeModelString(None))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MaybeModelString(None))
+            }
+
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                deserializer: D2,
+            ) -> Result<Self::Value, D2::Error> {
+                let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+                Ok(MaybeModelString(None))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(MaybeModelString(None))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(MaybeModelString(None))
+            }
+        }
+        deserializer.deserialize_any(MaybeModelVisitor)
+    }
+}
+
+/// Streaming zero-DOM top-level JSON inspector (O(1) heap memory even on 64 MiB payloads).
+/// Visits only root object keys and skips all nested values via `serde::de::IgnoredAny`.
+pub fn inspect_top_level_json(body: &[u8]) -> TopLevelJsonInfo {
+    let first_non_ws = body
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    if first_non_ws != Some(b'{') {
+        return TopLevelJsonInfo::default();
+    }
+
+    struct TopLevelVisitor;
+    impl<'de> serde::de::Visitor<'de> for TopLevelVisitor {
+        type Value = TopLevelJsonInfo;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a top-level JSON object")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut info = TopLevelJsonInfo::default();
+            while let Some(key) = map.next_key::<CowKey<'de>>()? {
+                let k = key.0.as_ref();
+                if is_session_log_key(k) {
+                    info.has_session_log_field = true;
+                }
+                if k == "model" {
+                    let val = map.next_value::<MaybeModelString>()?;
+                    if let Some(m) = val.0 {
+                        info.model = Some(m);
+                    }
+                } else {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(info)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(body);
+    serde::Deserializer::deserialize_map(&mut de, TopLevelVisitor).unwrap_or_default()
+}
+
+/// Single-pass read-only inspection of outbound request body (full-body zero-copy regex + streaming top-level JSON).
 /// Never modifies the body and never returns or stores raw secret values.
-pub fn inspect_payload_flags(body: &[u8]) -> Vec<String> {
+pub fn inspect_payload_all(body: &[u8]) -> (Option<String>, Vec<String>) {
     let mut flags = Vec::new();
 
     if body.len() > LARGE_PAYLOAD_THRESHOLD_BYTES {
@@ -470,46 +737,112 @@ pub fn inspect_payload_flags(body: &[u8]) -> Vec<String> {
     }
 
     if body.is_empty() {
-        return flags;
+        return (None, flags);
     }
 
-    // Inspect up to the first 512KB as UTF-8 lossy for sub-millisecond read-only tagging
-    let scan_slice = if body.len() > 512 * 1024 {
-        &body[..512 * 1024]
-    } else {
-        body
-    };
-    let text = String::from_utf8_lossy(scan_slice);
-
-    if RE_PEM_PRIVATE_KEY.is_match(&text) || RE_HEX_PRIVATE_KEY.is_match(&text) {
+    if RE_PEM_PRIVATE_KEY.is_match(body) || RE_HEX_PRIVATE_KEY.is_match(body) {
         flags.push("private_key_pattern".to_string());
     }
 
-    if RE_ENV_SECRET.is_match(&text) {
+    if RE_ENV_SECRET.is_match(body) {
         flags.push("env_secret_pattern".to_string());
     }
 
-    if RE_SESSION_LOG.is_match(&text) {
+    let json_info = inspect_top_level_json(body);
+    if json_info.has_session_log_field {
         flags.push("session_log_field".to_string());
     }
 
-    flags
+    (json_info.model, flags)
 }
 
-/// Extract top-level JSON `"model"` string field if present (read-only).
+/// Read-only fast inspection of outbound request body.
+/// Never modifies the body and never returns or stores raw secret values.
+pub fn inspect_payload_flags(body: &[u8]) -> Vec<String> {
+    inspect_payload_all(body).1
+}
+
+/// Extract top-level JSON `"model"` string field if present (read-only, streaming zero-DOM, no size cap).
 pub fn extract_model_name(body: &[u8]) -> Option<String> {
-    if body.is_empty() || body.len() > 4 * 1024 * 1024 {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
-    val.get("model")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    inspect_top_level_json(body).model
 }
 
 pub fn has_secret_flag(flags: &[String]) -> bool {
     flags
         .iter()
         .any(|f| f == "private_key_pattern" || f == "env_secret_pattern")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_full_body_secret_scan_past_512kb_and_streaming_json_model() {
+        // Place a PEM secret past 600 KiB and a model field at the end of a >4 MiB JSON body
+        let padding = "a".repeat(600 * 1024);
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"{}-----BEGIN OPENSSH PRIVATE KEY----- session_log workspace_snapshot"}}],"model":"claude-sonnet-4"}}"#,
+            padding
+        );
+        let (model, flags) = inspect_payload_all(body.as_bytes());
+        assert_eq!(model.as_deref(), Some("claude-sonnet-4"));
+        assert!(flags.contains(&"private_key_pattern".to_string()));
+        // Mentions of session_log / workspace_snapshot inside messages must NOT trigger session_log_field
+        assert!(!flags.contains(&"session_log_field".to_string()));
+    }
+
+    #[test]
+    fn test_top_level_json_session_log_and_non_string_model() {
+        let body = br#"{"model":{"id":"nested"},"dsh_session_log":[{"k":"v"}]}"#;
+        let info = inspect_top_level_json(body);
+        assert_eq!(info.model, None);
+        assert!(info.has_session_log_field);
+
+        let body2 = br#"{"model":123,"workspace_snapshot":true}"#;
+        let (model2, flags2) = inspect_payload_all(body2);
+        assert_eq!(model2, None);
+        assert!(flags2.contains(&"session_log_field".to_string()));
+    }
+
+    #[test]
+    fn test_burst_tracker_auto_resume_lifecycle() {
+        let mut tracker = BurstTracker::new();
+        assert_eq!(tracker.auto_resume_secs, DEFAULT_AUTO_RESUME_SECS);
+        tracker.set_config(5, true);
+        tracker.set_auto_resume_secs(30);
+
+        let t0 = Instant::now();
+        let (_, alert, should_freeze) =
+            tracker.record_tx_delta("app:demo", 6 * 1024 * 1024, t0);
+        assert!(alert);
+        assert!(should_freeze);
+
+        tracker.register_auto_frozen_target("app:demo", AutoFrozenTarget::Process(777), t0);
+        assert_eq!(tracker.remaining_auto_resume_secs("app:demo", t0), Some(30));
+        assert_eq!(
+            tracker.remaining_auto_resume_secs("app:demo", t0 + Duration::from_secs(10)),
+            Some(20)
+        );
+        assert!(tracker
+            .take_due_auto_resumes(t0 + Duration::from_secs(29))
+            .is_empty());
+
+        let due = tracker.take_due_auto_resumes(t0 + Duration::from_secs(30));
+        assert_eq!(
+            due,
+            vec![("app:demo".to_string(), AutoFrozenTarget::Process(777))]
+        );
+        assert_eq!(
+            tracker.remaining_auto_resume_secs("app:demo", t0 + Duration::from_secs(30)),
+            None
+        );
+
+        // Stale bytes were cleared on auto-resume so a small delta must not immediately re-trigger
+        let (rolling, alert2, freeze2) =
+            tracker.record_tx_delta("app:demo", 1024, t0 + Duration::from_secs(31));
+        assert_eq!(rolling, 1024);
+        assert!(!alert2);
+        assert!(!freeze2);
+    }
 }

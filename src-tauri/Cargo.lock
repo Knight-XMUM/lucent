@@ -1968,17 +1968,19 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lucent"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "bytes",
  "dirs 5.0.1",
  "futures-util",
+ "getrandom 0.2.17",
  "libc",
  "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "subtle",
  "sysinfo",
  "tauri",
  "tauri-build",
@@ -1988,6 +1990,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

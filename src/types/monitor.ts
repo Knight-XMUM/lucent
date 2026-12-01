@@ -30,6 +30,7 @@ export interface ChainHop {
   containerId: string | null;
   containerNetwork: string | null;
   listenPort: number | null;
+  routerTarget?: string | null;
   txBytesPerSec: number;
   rxBytesPerSec: number;
   blockedOrPaused: boolean;
@@ -131,6 +132,7 @@ export interface AppGroupNode {
   pipelineBlocks: PipelineBlock[];
   burstTxBytes10s: number;
   burstAlert: boolean;
+  autoResumeRemainingSecs?: number | null;
 }
 
 export interface NetworkInterfaceStat {
@@ -168,6 +170,7 @@ export interface MonitorSnapshot {
   blockedTargets: string[];
   burstThresholdMb: number;
   autoFreezeOnBurst: boolean;
+  autoResumeSecs: number;
   appGroups: AppGroupNode[];
   interfaceStats: NetworkInterfaceStat[];
   processes: ProcessNode[];

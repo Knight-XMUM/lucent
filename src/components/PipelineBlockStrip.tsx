@@ -5,11 +5,25 @@ import type {
   HopKind,
   PipelineBlock,
 } from "../types/monitor";
+import {
+  ConfirmActionDialog,
+  type ConfirmActionDetail,
+} from "./ConfirmActionDialog";
 
 interface PipelineBlockStripProps {
   blocks: PipelineBlock[];
   busyActionKey: string | null;
   onControlHop: (action: ChainHopAction) => Promise<void>;
+}
+
+interface PendingConfirm {
+  title: string;
+  description: string;
+  details: ConfirmActionDetail[];
+  note?: string;
+  confirmLabel: string;
+  tone?: "danger" | "warning";
+  action: ChainHopAction;
 }
 
 const HOP_KIND_META: Record<
@@ -50,14 +64,101 @@ function formatRate(bps: number): string {
   return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
 }
 
-function deriveRouterTargetId(hop: ChainHop): string {
+export function deriveRouterTargetId(hop: ChainHop): string | null {
+  const explicit = hop.routerTarget?.trim();
+  if (explicit) {
+    return explicit;
+  }
   if (hop.id.startsWith("prov:")) {
-    return hop.id.slice("prov:".length);
+    const stripped = hop.id.slice("prov:".length).trim();
+    return stripped || null;
   }
   if (hop.id.startsWith("ep:")) {
-    return hop.id.slice("ep:".length);
+    const stripped = hop.id.slice("ep:".length).trim();
+    return stripped || null;
   }
-  return hop.label;
+  return null;
+}
+
+export function describePipelineTargets(
+  block: PipelineBlock
+): ConfirmActionDetail[] {
+  const details: ConfirmActionDetail[] = [];
+
+  const dockerHop = block.hops.find(
+    (h) => h.kind === "dockerContainer" && h.containerId
+  );
+  const routerHop = block.hops.find(
+    (h) =>
+      (h.kind === "localRouter" || h.kind === "remoteEndpoint") &&
+      deriveRouterTargetId(h) !== null
+  );
+  const relayHop = block.hops.find(
+    (h) => h.kind === "localRelay" && h.pid !== null
+  );
+  const hostHop = block.hops.find(
+    (h) => h.kind === "hostProcess" && h.pid !== null
+  );
+
+  if (dockerHop && dockerHop.containerId) {
+    details.push({
+      label: "控制目标 (Docker)",
+      value: `${dockerHop.label} (${dockerHop.containerId.slice(0, 12)})`,
+      mono: true,
+    });
+  } else if (routerHop) {
+    const resolved = deriveRouterTargetId(routerHop);
+    if (resolved) {
+      details.push({
+        label: "路由阻断目标",
+        value: resolved,
+        mono: true,
+      });
+    }
+  } else if (relayHop && relayHop.pid !== null) {
+    details.push({
+      label: "控制目标 (中继 PID)",
+      value: `${relayHop.label} (PID ${relayHop.pid})`,
+      mono: true,
+    });
+  } else if (hostHop && hostHop.pid !== null) {
+    details.push({
+      label: "控制目标 (宿主机 PID)",
+      value: `${hostHop.label} (PID ${hostHop.pid})`,
+      mono: true,
+    });
+  }
+
+  const allRouterTargets = Array.from(
+    new Set(
+      block.hops
+        .map((h) => deriveRouterTargetId(h))
+        .filter((t): t is string => t !== null)
+    )
+  );
+  if (allRouterTargets.length > 0 && !details.some((d) => d.label === "路由阻断目标")) {
+    details.push({
+      label: "关联路由目标",
+      value: allRouterTargets.join(", "),
+      mono: true,
+    });
+  }
+
+  if (hostHop && hostHop.pid !== null && !details.some((d) => d.value.includes(`PID ${hostHop.pid}`))) {
+    details.push({
+      label: "关联进程",
+      value: `${hostHop.label} (PID ${hostHop.pid})`,
+      mono: true,
+    });
+  }
+
+  details.push({
+    label: "链路终点",
+    value: block.finalTarget,
+    mono: true,
+  });
+
+  return details;
 }
 
 export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
@@ -66,6 +167,9 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
   onControlHop,
 }) => {
   const [copiedHopId, setCopiedHopId] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(
+    null
+  );
 
   if (blocks.length === 0) return null;
 
@@ -77,6 +181,21 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
       window.setTimeout(() => setCopiedHopId(null), 1800);
     } catch {
       // Clipboard unavailable
+    }
+  };
+
+  const confirmBusy =
+    pendingConfirm !== null &&
+    busyActionKey ===
+      `${pendingConfirm.action.kind}:${pendingConfirm.action.targetId}`;
+
+  const handleConfirmExecute = async () => {
+    if (!pendingConfirm) return;
+    const action = pendingConfirm.action;
+    try {
+      await onControlHop(action);
+    } finally {
+      setPendingConfirm(null);
     }
   };
 
@@ -130,14 +249,28 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                 <button
                   type="button"
                   disabled={blockBusy}
-                  onClick={() =>
-                    void onControlHop({
+                  onClick={() => {
+                    const action: ChainHopAction = {
                       kind: "blockWholePipeline",
                       targetId: block.id,
                       appGroupId: block.appGroupId,
                       enable: !block.blocked,
-                    })
-                  }
+                    };
+                    if (block.blocked) {
+                      void onControlHop(action);
+                    } else {
+                      setPendingConfirm({
+                        title: "确认阻断整条链路？",
+                        description:
+                          "将对当前链路最高精度的可逆控制点执行熔断或阻断，可能中断正在进行的 AI 请求或任务。",
+                        details: describePipelineTargets(block),
+                        note: "宿主机进程挂起与 Docker 容器暂停/断网均为可逆操作，退出 Lucent 后将自动恢复。",
+                        confirmLabel: "确认 Block 整条链路",
+                        tone: "danger",
+                        action,
+                      });
+                    }
+                  }}
                   className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
                     block.blocked
                       ? "border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
@@ -168,7 +301,9 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                     ? `dockerNetDisconnect:${hop.containerId}`
                     : "";
                   const routeTarget = deriveRouterTargetId(hop);
-                  const routeKey = `routerBlockTarget:${routeTarget}`;
+                  const routeKey = routeTarget
+                    ? `routerBlockTarget:${routeTarget}`
+                    : "";
 
                   return (
                     <React.Fragment key={`${block.id}-${hop.id}-${idx}`}>
@@ -234,14 +369,38 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                               <button
                                 type="button"
                                 disabled={busyActionKey === stopKey}
-                                onClick={() =>
-                                  void onControlHop({
+                                onClick={() => {
+                                  const action: ChainHopAction = {
                                     kind: "processStop",
                                     targetId: String(hop.pid),
                                     appGroupId: block.appGroupId,
                                     enable: !hop.blockedOrPaused,
-                                  })
-                                }
+                                  };
+                                  if (hop.blockedOrPaused) {
+                                    void onControlHop(action);
+                                  } else {
+                                    setPendingConfirm({
+                                      title: "确认挂起进程 (SIGSTOP)？",
+                                      description:
+                                        "挂起后该进程将立即暂停执行及所有网络收发，直到您点击 CONT 恢复。",
+                                      details: [
+                                        {
+                                          label: "进程名称",
+                                          value: hop.label,
+                                        },
+                                        {
+                                          label: "PID",
+                                          value: String(hop.pid),
+                                          mono: true,
+                                        },
+                                      ],
+                                      note: "该操作可随时一键恢复；退出 Lucent 时也会自动向进程发送 SIGCONT 恢复运行。",
+                                      confirmLabel: "确认 STOP",
+                                      tone: "danger",
+                                      action,
+                                    });
+                                  }
+                                }}
                                 className={`rounded border px-2 py-0.5 text-[10.5px] font-semibold transition-colors disabled:opacity-50 ${
                                   hop.blockedOrPaused
                                     ? "border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
@@ -258,14 +417,48 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                 <button
                                   type="button"
                                   disabled={busyActionKey === pauseKey}
-                                  onClick={() =>
-                                    void onControlHop({
+                                  onClick={() => {
+                                    const containerId = hop.containerId!;
+                                    const action: ChainHopAction = {
                                       kind: "dockerPause",
-                                      targetId: hop.containerId!,
+                                      targetId: containerId,
                                       appGroupId: block.appGroupId,
                                       enable: !hop.blockedOrPaused,
-                                    })
-                                  }
+                                    };
+                                    if (hop.blockedOrPaused) {
+                                      void onControlHop(action);
+                                    } else {
+                                      setPendingConfirm({
+                                        title: "确认暂停 Docker 容器？",
+                                        description:
+                                          "将执行 docker pause 冻结该容器内所有进程，正在运行的请求会立即停滞。",
+                                        details: [
+                                          {
+                                            label: "容器名称",
+                                            value: hop.label,
+                                          },
+                                          {
+                                            label: "Container ID",
+                                            value: containerId,
+                                            mono: true,
+                                          },
+                                          ...(hop.containerNetwork
+                                            ? [
+                                                {
+                                                  label: "所属网络",
+                                                  value: hop.containerNetwork,
+                                                  mono: true,
+                                                },
+                                              ]
+                                            : []),
+                                        ],
+                                        note: "退出 Lucent 后将自动 unpause 恢复该容器运行。",
+                                        confirmLabel: "确认 Docker Pause",
+                                        tone: "danger",
+                                        action,
+                                      });
+                                    }
+                                  }}
                                   className={`rounded border px-2 py-0.5 text-[10.5px] font-semibold transition-colors disabled:opacity-50 ${
                                     hop.blockedOrPaused
                                       ? "border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
@@ -280,14 +473,45 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                 <button
                                   type="button"
                                   disabled={busyActionKey === netKey}
-                                  onClick={() =>
-                                    void onControlHop({
+                                  onClick={() => {
+                                    const containerId = hop.containerId!;
+                                    const action: ChainHopAction = {
                                       kind: "dockerNetDisconnect",
-                                      targetId: hop.containerId!,
+                                      targetId: containerId,
                                       appGroupId: block.appGroupId,
                                       enable: !hop.networkDisconnected,
-                                    })
-                                  }
+                                    };
+                                    if (hop.networkDisconnected) {
+                                      void onControlHop(action);
+                                    } else {
+                                      setPendingConfirm({
+                                        title: "确认断开容器网络？",
+                                        description:
+                                          "将把该容器从当前 Docker 网络断开，切断其所有出站与入站连接。",
+                                        details: [
+                                          {
+                                            label: "容器名称",
+                                            value: hop.label,
+                                          },
+                                          {
+                                            label: "Container ID",
+                                            value: containerId,
+                                            mono: true,
+                                          },
+                                          {
+                                            label: "Docker 网络",
+                                            value:
+                                              hop.containerNetwork ?? "默认网络",
+                                            mono: true,
+                                          },
+                                        ],
+                                        note: "退出 Lucent 后将自动重新连接该容器网络。",
+                                        confirmLabel: "确认断网",
+                                        tone: "warning",
+                                        action,
+                                      });
+                                    }
+                                  }}
                                   className={`rounded border px-2 py-0.5 text-[10.5px] font-semibold transition-colors disabled:opacity-50 ${
                                     hop.networkDisconnected
                                       ? "border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
@@ -300,27 +524,51 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                             )}
 
                           {(hop.kind === "localRouter" ||
-                            hop.kind === "remoteEndpoint") && (
-                            <button
-                              type="button"
-                              disabled={busyActionKey === routeKey}
-                              onClick={() =>
-                                void onControlHop({
-                                  kind: "routerBlockTarget",
-                                  targetId: routeTarget,
-                                  appGroupId: block.appGroupId,
-                                  enable: !hop.blockedOrPaused,
-                                })
-                              }
-                              className={`rounded border px-2 py-0.5 text-[10.5px] font-semibold transition-colors disabled:opacity-50 ${
-                                hop.blockedOrPaused
-                                  ? "border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-                                  : "border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:border-red-300 hover:bg-red-50 hover:text-red-700"
-                              }`}
-                            >
-                              {hop.blockedOrPaused ? "恢复放行" : "403 Block"}
-                            </button>
-                          )}
+                            hop.kind === "remoteEndpoint") &&
+                            routeTarget !== null && (
+                              <button
+                                type="button"
+                                disabled={busyActionKey === routeKey}
+                                onClick={() => {
+                                  const action: ChainHopAction = {
+                                    kind: "routerBlockTarget",
+                                    targetId: routeTarget,
+                                    appGroupId: block.appGroupId,
+                                    enable: !hop.blockedOrPaused,
+                                  };
+                                  if (hop.blockedOrPaused) {
+                                    void onControlHop(action);
+                                  } else {
+                                    setPendingConfirm({
+                                      title: "确认启用 403 路由阻断？",
+                                      description:
+                                        "Local Router 将对发往该目标的请求直接返回 403 Forbidden，直到您点击「恢复放行」。",
+                                      details: [
+                                        {
+                                          label: "阻断目标",
+                                          value: routeTarget,
+                                          mono: true,
+                                        },
+                                        {
+                                          label: "节点名称",
+                                          value: hop.label,
+                                        },
+                                      ],
+                                      confirmLabel: "确认 403 Block",
+                                      tone: "danger",
+                                      action,
+                                    });
+                                  }
+                                }}
+                                className={`rounded border px-2 py-0.5 text-[10.5px] font-semibold transition-colors disabled:opacity-50 ${
+                                  hop.blockedOrPaused
+                                    ? "border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                                    : "border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:border-red-300 hover:bg-red-50 hover:text-red-700"
+                                }`}
+                              >
+                                {hop.blockedOrPaused ? "恢复放行" : "403 Block"}
+                              </button>
+                            )}
 
                           {hop.probeEnvHint && (
                             <button
@@ -350,6 +598,19 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
           );
         })}
       </div>
+
+      <ConfirmActionDialog
+        open={pendingConfirm !== null}
+        title={pendingConfirm?.title ?? ""}
+        description={pendingConfirm?.description ?? ""}
+        details={pendingConfirm?.details}
+        note={pendingConfirm?.note}
+        confirmLabel={pendingConfirm?.confirmLabel ?? "确认"}
+        tone={pendingConfirm?.tone ?? "danger"}
+        busy={confirmBusy}
+        onConfirm={handleConfirmExecute}
+        onCancel={() => setPendingConfirm(null)}
+      />
     </section>
   );
 };

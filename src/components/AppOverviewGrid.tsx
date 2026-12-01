@@ -1,10 +1,15 @@
-import React from "react";
+import React, { useState } from "react";
 import type {
   ApiTrafficRecord,
   AppGroupNode,
   ChainHopAction,
   RoutingProvider,
 } from "../types/monitor";
+import {
+  ConfirmActionDialog,
+  type ConfirmActionDetail,
+} from "./ConfirmActionDialog";
+import { describePipelineTargets } from "./PipelineBlockStrip";
 
 interface AppOverviewGridProps {
   listenAddr: string;
@@ -15,6 +20,16 @@ interface AppOverviewGridProps {
   onSelectApp: (appGroupId: string) => void;
   onOpenProviders: () => void;
   onControlHop: (action: ChainHopAction) => Promise<void>;
+}
+
+interface PendingConfirm {
+  title: string;
+  description: string;
+  details: ConfirmActionDetail[];
+  note?: string;
+  confirmLabel: string;
+  tone?: "danger" | "warning";
+  action: ChainHopAction;
 }
 
 function formatRate(bps: number): string {
@@ -43,8 +58,27 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
   onOpenProviders,
   onControlHop,
 }) => {
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(
+    null
+  );
+
   const defaultProvider =
     providers.find((p) => p.isDefault) ?? providers[0] ?? null;
+
+  const confirmBusy =
+    pendingConfirm !== null &&
+    busyActionKey ===
+      `${pendingConfirm.action.kind}:${pendingConfirm.action.targetId}`;
+
+  const handleConfirmExecute = async () => {
+    if (!pendingConfirm) return;
+    const action = pendingConfirm.action;
+    try {
+      await onControlHop(action);
+    } finally {
+      setPendingConfirm(null);
+    }
+  };
 
   return (
     <div className="flex flex-col gap-4">
@@ -95,6 +129,9 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
           {appGroups.map((app) => {
             const isActive = app.txBytesPerSec > 0 || app.rxBytesPerSec > 0;
             const isRouter = app.primaryVia === "router";
+            const hasAutoResumeCountdown =
+              app.autoResumeRemainingSecs != null &&
+              app.autoResumeRemainingSecs > 0;
             const lineColor = app.burstAlert
               ? "#DC2626"
               : isActive
@@ -108,29 +145,150 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
               primaryBlock?.blocked || app.anyStopped;
             const blockActionKey = primaryBlock
               ? `blockWholePipeline:${primaryBlock.id}`
-              : app.pids[0]
+              : app.pids[0] !== undefined
                 ? `processStop:${app.pids[0]}`
                 : "";
             const isBlockBusy =
               blockActionKey !== "" && busyActionKey === blockActionKey;
 
-            const handleQuickFreezeOrBlock = (e: React.MouseEvent) => {
+            const executeImmediateRestore = (e: React.MouseEvent) => {
               e.stopPropagation();
-              if (primaryBlock) {
+              if (primaryBlock?.blocked) {
                 void onControlHop({
                   kind: "blockWholePipeline",
                   targetId: primaryBlock.id,
                   appGroupId: app.id,
-                  enable: !primaryBlock.blocked,
+                  enable: false,
                 });
-              } else if (app.pids[0] !== undefined) {
+                return;
+              }
+              const pausedDockerHop = app.pipelineBlocks
+                .flatMap((b) => b.hops)
+                .find(
+                  (h) =>
+                    h.kind === "dockerContainer" &&
+                    h.blockedOrPaused &&
+                    h.containerId
+                );
+              if (pausedDockerHop?.containerId) {
+                void onControlHop({
+                  kind: "dockerPause",
+                  targetId: pausedDockerHop.containerId,
+                  appGroupId: app.id,
+                  enable: false,
+                });
+                return;
+              }
+              const stoppedProcHop = app.pipelineBlocks
+                .flatMap((b) => b.hops)
+                .find((h) => h.blockedOrPaused && h.pid !== null);
+              if (stoppedProcHop?.pid !== undefined && stoppedProcHop.pid !== null) {
+                void onControlHop({
+                  kind: "processStop",
+                  targetId: String(stoppedProcHop.pid),
+                  appGroupId: app.id,
+                  enable: false,
+                });
+                return;
+              }
+              if (app.pids[0] !== undefined) {
                 void onControlHop({
                   kind: "processStop",
                   targetId: String(app.pids[0]),
                   appGroupId: app.id,
-                  enable: !app.anyStopped,
+                  enable: false,
+                });
+              } else if (primaryBlock) {
+                void onControlHop({
+                  kind: "blockWholePipeline",
+                  targetId: primaryBlock.id,
+                  appGroupId: app.id,
+                  enable: false,
                 });
               }
+            };
+
+            const handleQuickFreezeOrBlock = (e: React.MouseEvent) => {
+              e.stopPropagation();
+              if (pipelineBlocked) {
+                executeImmediateRestore(e);
+                return;
+              }
+              if (primaryBlock) {
+                setPendingConfirm({
+                  title: `确认冻结 / 阻断 ${app.name} 链路？`,
+                  description:
+                    "将对该应用的主链路执行可逆熔断或阻断，可能中断当前正在进行的请求。",
+                  details: [
+                    { label: "应用名称", value: app.name },
+                    ...describePipelineTargets(primaryBlock),
+                  ],
+                  note: "进程挂起与容器控制均为可逆操作，退出 Lucent 后将自动恢复。",
+                  confirmLabel: "确认阻断链路",
+                  tone: "danger",
+                  action: {
+                    kind: "blockWholePipeline",
+                    targetId: primaryBlock.id,
+                    appGroupId: app.id,
+                    enable: true,
+                  },
+                });
+              } else if (app.pids[0] !== undefined) {
+                setPendingConfirm({
+                  title: `确认冻结 ${app.name} 进程？`,
+                  description:
+                    "将向该进程发送 SIGSTOP 暂停执行与网络传输，直到您点击恢复。",
+                  details: [
+                    { label: "应用名称", value: app.name },
+                    {
+                      label: "PID",
+                      value: String(app.pids[0]),
+                      mono: true,
+                    },
+                  ],
+                  note: "该操作可随时一键恢复；退出 Lucent 时也会自动恢复进程运行。",
+                  confirmLabel: "确认冻结",
+                  tone: "danger",
+                  action: {
+                    kind: "processStop",
+                    targetId: String(app.pids[0]),
+                    appGroupId: app.id,
+                    enable: true,
+                  },
+                });
+              }
+            };
+
+            const handleRightBlockChain = (e: React.MouseEvent) => {
+              e.stopPropagation();
+              if (!primaryBlock) return;
+              if (primaryBlock.blocked) {
+                void onControlHop({
+                  kind: "blockWholePipeline",
+                  targetId: primaryBlock.id,
+                  appGroupId: app.id,
+                  enable: false,
+                });
+                return;
+              }
+              setPendingConfirm({
+                title: `确认 Block ${app.name} 整条链路？`,
+                description:
+                  "将对该应用主链路的控制点执行熔断或 403 阻断，可能中断正在进行的任务。",
+                details: [
+                  { label: "应用名称", value: app.name },
+                  ...describePipelineTargets(primaryBlock),
+                ],
+                note: "宿主机进程挂起与 Docker 容器暂停均为可逆操作，退出 Lucent 后将自动恢复。",
+                confirmLabel: "确认 Block 链路",
+                tone: "danger",
+                action: {
+                  kind: "blockWholePipeline",
+                  targetId: primaryBlock.id,
+                  appGroupId: app.id,
+                  enable: true,
+                },
+              });
             };
 
             return (
@@ -148,7 +306,7 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                 className={`group grid cursor-pointer grid-cols-1 items-center gap-3 rounded-xl border bg-white px-5 py-4 text-left transition-all hover:border-[#111827] hover:shadow-xs lg:grid-cols-[minmax(275px,1.25fr)_54px_minmax(200px,0.95fr)_54px_minmax(240px,1.15fr)_24px] lg:gap-0 ${
                   app.burstAlert
                     ? "border-red-400 bg-red-50/20 ring-1 ring-red-200"
-                    : app.anyStopped || pipelineBlocked
+                    : app.anyStopped || pipelineBlocked || hasAutoResumeCountdown
                       ? "border-amber-300 bg-amber-50/20"
                       : isActive
                         ? "border-emerald-200"
@@ -162,7 +320,7 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                       className={`h-2.5 w-2.5 shrink-0 rounded-full ${
                         app.burstAlert
                           ? "animate-pulse bg-red-600"
-                          : app.anyStopped
+                          : app.anyStopped || hasAutoResumeCountdown
                             ? "bg-amber-500"
                             : isActive
                               ? "animate-pulse bg-emerald-600"
@@ -207,6 +365,22 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                       <span className="text-[#94A3B8]">idle</span>
                     )}
                   </div>
+
+                  {hasAutoResumeCountdown && (
+                    <div className="mt-2 flex flex-wrap items-center gap-2 pl-4">
+                      <span className="font-mono-tabular inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10.5px] font-bold text-amber-800 ring-1 ring-amber-200">
+                        自动冻结 · {app.autoResumeRemainingSecs}s 后恢复
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isBlockBusy}
+                        onClick={executeImmediateRestore}
+                        className="rounded border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                      >
+                        {isBlockBusy ? "..." : "立即恢复"}
+                      </button>
+                    </div>
+                  )}
 
                   {app.burstAlert && (
                     <div className="mt-2 flex items-center gap-2 pl-4">
@@ -351,7 +525,7 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                     <button
                       type="button"
                       disabled={isBlockBusy}
-                      onClick={handleQuickFreezeOrBlock}
+                      onClick={handleRightBlockChain}
                       className={`shrink-0 rounded-md px-2 py-1 text-[10.5px] font-semibold transition-colors disabled:opacity-50 ${
                         primaryBlock.blocked
                           ? "border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
@@ -376,6 +550,19 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
           })}
         </div>
       )}
+
+      <ConfirmActionDialog
+        open={pendingConfirm !== null}
+        title={pendingConfirm?.title ?? ""}
+        description={pendingConfirm?.description ?? ""}
+        details={pendingConfirm?.details}
+        note={pendingConfirm?.note}
+        confirmLabel={pendingConfirm?.confirmLabel ?? "确认"}
+        tone={pendingConfirm?.tone ?? "danger"}
+        busy={confirmBusy}
+        onConfirm={handleConfirmExecute}
+        onCancel={() => setPendingConfirm(null)}
+      />
     </div>
   );
 };
