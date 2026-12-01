@@ -1,0 +1,483 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  clearTrafficRecords,
+  controlChainHop,
+  deleteProvider,
+  getMonitorSnapshot,
+  setBurstFuseConfig,
+  setDefaultProvider,
+  setProcessStopped,
+  subscribeMonitorSnapshots,
+  upsertProvider,
+  type StreamStatus,
+} from "./api/client";
+import { AppDetailView } from "./components/AppDetailView";
+import { AppOverviewGrid } from "./components/AppOverviewGrid";
+import { ProvidersView } from "./components/ProvidersView";
+import type {
+  ChainHopAction,
+  MonitorSnapshot,
+  UpsertProviderInput,
+} from "./types/monitor";
+
+type ActiveScreen =
+  | { kind: "overview" }
+  | { kind: "detail"; appGroupId: string }
+  | { kind: "providers" };
+
+const THRESHOLD_PRESETS_MB = [5, 10, 25, 50];
+
+const EMPTY_SNAPSHOT: MonitorSnapshot = {
+  listenAddr: "127.0.0.1:3425",
+  updatedAtMs: 0,
+  totalTxBytesPerSec: 0,
+  totalRxBytesPerSec: 0,
+  inFlightCount: 0,
+  dockerAvailable: false,
+  activeContainerCount: 0,
+  blockedTargets: [],
+  burstThresholdMb: 10,
+  autoFreezeOnBurst: false,
+  appGroups: [],
+  interfaceStats: [],
+  processes: [],
+  endpoints: [],
+  connections: [],
+  recentTraffic: [],
+  providers: [],
+};
+
+function formatRate(bps: number): string {
+  if (bps <= 0) return "0 B/s";
+  if (bps < 1024) return `${Math.round(bps)} B/s`;
+  if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(1)} KB/s`;
+  return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
+}
+
+function formatTimestampTenth(ms: number): string {
+  if (!ms) return "--:--:--.-";
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  const tenth = Math.floor(d.getMilliseconds() / 100);
+  return `${hh}:${mm}:${ss}.${tenth}`;
+}
+
+export const App: React.FC = () => {
+  const [snapshot, setSnapshot] = useState<MonitorSnapshot>(EMPTY_SNAPSHOT);
+  const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
+  const [paused, setPaused] = useState<boolean>(false);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const [screen, setScreen] = useState<ActiveScreen>({ kind: "overview" });
+  const [busyPid, setBusyPid] = useState<number | null>(null);
+  const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
+  const [updatingFuse, setUpdatingFuse] = useState<boolean>(false);
+
+  const pausedRef = useRef<boolean>(false);
+  const latestBufferedRef = useRef<MonitorSnapshot | null>(null);
+
+  const applySnapshot = useCallback((next: MonitorSnapshot) => {
+    setSnapshot(next);
+    setErrorBanner(null);
+    if (typeof document !== "undefined" && next.listenAddr) {
+      document.title = `Lucent · ${next.listenAddr}`;
+    }
+  }, []);
+
+  useEffect(() => {
+    pausedRef.current = paused;
+    if (!paused && latestBufferedRef.current) {
+      applySnapshot(latestBufferedRef.current);
+      latestBufferedRef.current = null;
+    }
+  }, [paused, applySnapshot]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeMonitorSnapshots(
+      (next) => {
+        if (pausedRef.current) {
+          latestBufferedRef.current = next;
+          return;
+        }
+        applySnapshot(next);
+      },
+      (status) => {
+        setStreamStatus(status);
+      }
+    );
+    return unsubscribe;
+  }, [applySnapshot]);
+
+  const selectedApp = useMemo(() => {
+    if (screen.kind !== "detail") return null;
+    return snapshot.appGroups.find((g) => g.id === screen.appGroupId) ?? null;
+  }, [screen, snapshot.appGroups]);
+
+  const topInterfaces = useMemo(
+    () => snapshot.interfaceStats.slice(0, 2),
+    [snapshot.interfaceStats]
+  );
+
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
+    try {
+      const next = await getMonitorSnapshot();
+      latestBufferedRef.current = null;
+      applySnapshot(next);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "刷新实时快照失败"
+      );
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleToggleProcessStop = async (pid: number, stopped: boolean) => {
+    setBusyPid(pid);
+    setErrorBanner(null);
+    try {
+      const next = await setProcessStopped(pid, stopped);
+      applySnapshot(next);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : `进程 PID ${pid} 状态切换失败`
+      );
+    } finally {
+      setBusyPid(null);
+    }
+  };
+
+  const handleControlHop = async (action: ChainHopAction) => {
+    const key = `${action.kind}:${action.targetId}`;
+    setBusyActionKey(key);
+    setErrorBanner(null);
+    try {
+      const next = await controlChainHop(action);
+      applySnapshot(next);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "链路控制操作执行失败"
+      );
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const handleCycleBurstThreshold = async () => {
+    const idx = THRESHOLD_PRESETS_MB.indexOf(snapshot.burstThresholdMb);
+    const nextThreshold =
+      THRESHOLD_PRESETS_MB[(idx + 1) % THRESHOLD_PRESETS_MB.length];
+    setUpdatingFuse(true);
+    setErrorBanner(null);
+    try {
+      const next = await setBurstFuseConfig(
+        nextThreshold,
+        snapshot.autoFreezeOnBurst
+      );
+      applySnapshot(next);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "更新突发上传阈值失败"
+      );
+    } finally {
+      setUpdatingFuse(false);
+    }
+  };
+
+  const handleToggleAutoFreeze = async () => {
+    setUpdatingFuse(true);
+    setErrorBanner(null);
+    try {
+      const next = await setBurstFuseConfig(
+        snapshot.burstThresholdMb,
+        !snapshot.autoFreezeOnBurst
+      );
+      applySnapshot(next);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "切换自动冻结开关失败"
+      );
+    } finally {
+      setUpdatingFuse(false);
+    }
+  };
+
+  const handleUpsertProvider = async (input: UpsertProviderInput) => {
+    setErrorBanner(null);
+    const next = await upsertProvider(input);
+    applySnapshot(next);
+  };
+
+  const handleDeleteProvider = async (slug: string) => {
+    setErrorBanner(null);
+    try {
+      const next = await deleteProvider(slug);
+      applySnapshot(next);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "删除 Provider 失败");
+    }
+  };
+
+  const handleSetDefaultProvider = async (slug: string) => {
+    setErrorBanner(null);
+    try {
+      const next = await setDefaultProvider(slug);
+      applySnapshot(next);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "切换默认 Provider 失败"
+      );
+    }
+  };
+
+  const handleClearTraffic = async () => {
+    setErrorBanner(null);
+    try {
+      const next = await clearTrafficRecords();
+      applySnapshot(next);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "清空流量记录失败");
+    }
+  };
+
+  const isLive = streamStatus === "live" && !paused;
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[#F8FAFC] text-[#0F172A]">
+      {/* Compact Top Bar */}
+      <header className="sticky top-0 z-30 flex min-h-[44px] flex-wrap items-center justify-between gap-2.5 border-b border-[#E2E8F0] bg-white px-4 py-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* LIVE / PAUSED Toggle */}
+          <button
+            type="button"
+            onClick={() => setPaused((p) => !p)}
+            title={paused ? "点击恢复实时流" : "点击暂停界面刷新"}
+            className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10.5px] font-bold tracking-wide transition-colors ${
+              paused
+                ? "bg-amber-100 text-amber-800 hover:bg-amber-200"
+                : isLive
+                  ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                  : "bg-slate-100 text-slate-600"
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                paused
+                  ? "bg-amber-500"
+                  : isLive
+                    ? "animate-pulse bg-emerald-600"
+                    : "bg-slate-400"
+              }`}
+            />
+            {paused
+              ? "PAUSED"
+              : streamStatus === "live"
+                ? "LIVE"
+                : streamStatus === "reconnecting"
+                  ? "RECONNECTING"
+                  : "CONNECTING"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setScreen({ kind: "overview" })}
+            className="text-[14px] font-bold tracking-tight text-[#0F172A] hover:text-slate-700"
+          >
+            Lucent
+          </button>
+
+          <span className="font-mono-tabular rounded bg-[#F1F5F9] px-2 py-0.5 text-[11px] font-semibold text-[#334155]">
+            Router {snapshot.listenAddr}
+          </span>
+
+          {snapshot.dockerAvailable && snapshot.activeContainerCount > 0 && (
+            <span className="font-mono-tabular rounded bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-700">
+              Docker: {snapshot.activeContainerCount} active
+            </span>
+          )}
+
+          <span className="font-mono-tabular hidden text-[11px] text-[#64748B] xl:inline">
+            {formatTimestampTenth(snapshot.updatedAtMs)}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Hardware NIC Live Rate Pills */}
+          {topInterfaces.length > 0 ? (
+            <div className="hidden flex-wrap items-center gap-1.5 lg:flex">
+              {topInterfaces.map((nic) => {
+                const nicActive =
+                  nic.txBytesPerSec > 0 || nic.rxBytesPerSec > 0;
+                return (
+                  <div
+                    key={nic.name}
+                    className="font-mono-tabular flex items-center gap-1.5 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 text-[10.5px]"
+                  >
+                    <span
+                      className={`font-semibold ${
+                        nic.isTunProxy ? "text-violet-700" : "text-[#334155]"
+                      }`}
+                    >
+                      {nic.name}
+                    </span>
+                    <span
+                      className={
+                        nicActive
+                          ? "font-semibold text-emerald-700"
+                          : "text-[#94A3B8]"
+                      }
+                    >
+                      ↑{formatRate(nic.txBytesPerSec)}
+                    </span>
+                    <span
+                      className={
+                        nicActive
+                          ? "font-semibold text-blue-700"
+                          : "text-[#94A3B8]"
+                      }
+                    >
+                      ↓{formatRate(nic.rxBytesPerSec)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="font-mono-tabular hidden items-center gap-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-0.5 text-[11px] text-[#64748B] lg:flex">
+              <span>↑ {formatRate(snapshot.totalTxBytesPerSec)}</span>
+              <span>↓ {formatRate(snapshot.totalRxBytesPerSec)}</span>
+            </div>
+          )}
+
+          {/* Burst-Fuse Control Pill */}
+          <div className="inline-flex items-center overflow-hidden rounded-md border border-[#E2E8F0] bg-[#F8FAFC] text-[11px]">
+            <button
+              type="button"
+              disabled={updatingFuse}
+              onClick={() => void handleCycleBurstThreshold()}
+              title="点击切换 10 秒突发上传预警阈值 (5 / 10 / 25 / 50 MB)"
+              className="font-mono-tabular px-2 py-0.5 font-medium text-[#334155] hover:bg-white hover:text-[#0F172A] disabled:opacity-50"
+            >
+              上传预警: {snapshot.burstThresholdMb}MB/10s
+            </button>
+            <button
+              type="button"
+              disabled={updatingFuse}
+              onClick={() => void handleToggleAutoFreeze()}
+              title="开启后：10s 突发上传超过阈值时自动挂起对应进程或容器一次"
+              className={`border-l border-[#E2E8F0] px-2 py-0.5 font-semibold transition-colors disabled:opacity-50 ${
+                snapshot.autoFreezeOnBurst
+                  ? "bg-red-50 text-red-700 hover:bg-red-100"
+                  : "text-[#64748B] hover:bg-white hover:text-[#0F172A]"
+              }`}
+            >
+              自动冻结 {snapshot.autoFreezeOnBurst ? "ON" : "OFF"}
+            </button>
+          </div>
+
+          {snapshot.inFlightCount > 0 && (
+            <span className="font-mono-tabular inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-600" />
+              In-Flight {snapshot.inFlightCount}
+            </span>
+          )}
+
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void handleManualRefresh()}
+            className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-[11.5px] font-medium text-[#334155] hover:border-slate-300 hover:bg-white disabled:opacity-50"
+          >
+            {refreshing ? "..." : "Refresh"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setScreen((prev) =>
+                prev.kind === "providers"
+                  ? { kind: "overview" }
+                  : { kind: "providers" }
+              )
+            }
+            className={`rounded-md px-2.5 py-1 text-[11.5px] font-semibold transition-colors ${
+              screen.kind === "providers"
+                ? "bg-[#0F172A] text-white"
+                : "border border-[#111827] bg-white text-[#111827] hover:bg-[#111827] hover:text-white"
+            }`}
+          >
+            Providers{" "}
+            <span className="font-mono-tabular opacity-80">
+              ({snapshot.providers.length})
+            </span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="mx-auto flex w-full max-w-[1280px] flex-1 flex-col gap-3 p-4">
+        {errorBanner && (
+          <div className="flex items-center justify-between rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-[12px] text-red-700">
+            <span>{errorBanner}</span>
+            <button
+              type="button"
+              onClick={() => setErrorBanner(null)}
+              className="ml-4 font-semibold hover:underline"
+            >
+              关闭
+            </button>
+          </div>
+        )}
+
+        {screen.kind === "providers" ? (
+          <ProvidersView
+            listenAddr={snapshot.listenAddr}
+            providers={snapshot.providers}
+            onBack={() => setScreen({ kind: "overview" })}
+            onUpsertProvider={handleUpsertProvider}
+            onDeleteProvider={handleDeleteProvider}
+            onSetDefaultProvider={handleSetDefaultProvider}
+          />
+        ) : screen.kind === "detail" && selectedApp ? (
+          <AppDetailView
+            listenAddr={snapshot.listenAddr}
+            app={selectedApp}
+            processes={snapshot.processes}
+            connections={snapshot.connections}
+            endpoints={snapshot.endpoints}
+            recentTraffic={snapshot.recentTraffic}
+            providers={snapshot.providers}
+            inFlightCount={snapshot.inFlightCount}
+            busyPid={busyPid}
+            busyActionKey={busyActionKey}
+            onBack={() => setScreen({ kind: "overview" })}
+            onToggleProcessStop={(pid, stopped) =>
+              void handleToggleProcessStop(pid, stopped)
+            }
+            onControlHop={handleControlHop}
+            onClearTraffic={handleClearTraffic}
+          />
+        ) : (
+          <AppOverviewGrid
+            listenAddr={snapshot.listenAddr}
+            appGroups={snapshot.appGroups}
+            recentTraffic={snapshot.recentTraffic}
+            providers={snapshot.providers}
+            busyActionKey={busyActionKey}
+            onSelectApp={(appGroupId) =>
+              setScreen({ kind: "detail", appGroupId })
+            }
+            onOpenProviders={() => setScreen({ kind: "providers" })}
+            onControlHop={handleControlHop}
+          />
+        )}
+      </main>
+    </div>
+  );
+};
+
+export default App;

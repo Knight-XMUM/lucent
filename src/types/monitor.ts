@@ -1,0 +1,187 @@
+export type ProtocolKind = "openai" | "anthropic" | "ollama" | "custom";
+export type TransportVia = "router" | "direct";
+
+export type HopKind =
+  | "hostProcess"
+  | "localRouter"
+  | "localRelay"
+  | "dockerContainer"
+  | "remoteEndpoint";
+
+export interface RoutingProvider {
+  id: string;
+  slug: string;
+  name: string;
+  protocol: ProtocolKind;
+  upstreamUrl: string;
+  localBaseUrl: string;
+  isDefault: boolean;
+  enabled: boolean;
+  blockOnSecret: boolean;
+  autoDetectedSource: string | null;
+}
+
+export interface ChainHop {
+  id: string;
+  kind: HopKind;
+  label: string;
+  detail: string;
+  pid: number | null;
+  containerId: string | null;
+  containerNetwork: string | null;
+  listenPort: number | null;
+  txBytesPerSec: number;
+  rxBytesPerSec: number;
+  blockedOrPaused: boolean;
+  networkDisconnected: boolean;
+  probeEnvHint: string | null;
+}
+
+export interface PipelineBlock {
+  id: string;
+  appGroupId: string;
+  summaryChain: string[];
+  hasDockerHop: boolean;
+  hopCount: number;
+  finalTarget: string;
+  activeConnCount: number;
+  blocked: boolean;
+  hops: ChainHop[];
+}
+
+export interface ChainHopAction {
+  kind:
+    | "processStop"
+    | "dockerPause"
+    | "dockerNetDisconnect"
+    | "routerBlockTarget"
+    | "blockWholePipeline";
+  targetId: string;
+  appGroupId?: string;
+  enable: boolean;
+}
+
+export interface ProcessNode {
+  pid: number;
+  ppid: number;
+  appGroupId: string;
+  name: string;
+  cmdSummary: string;
+  activeConnCount: number;
+  routedConnCount: number;
+  directConnCount: number;
+  stopped: boolean;
+  txBytesPerSec: number;
+  rxBytesPerSec: number;
+  totalTxBytes: number;
+  totalRxBytes: number;
+  cpuUsagePct: number;
+  memoryMb: number;
+}
+
+export interface ConnectionEdge {
+  id: string;
+  pid: number;
+  appGroupId: string;
+  processName: string;
+  via: TransportVia;
+  localAddr: string;
+  remoteAddr: string;
+  resolvedHost: string | null;
+  isTunFakeIp: boolean;
+  targetId: string;
+  targetLabel: string;
+  state: string;
+}
+
+export interface EndpointNode {
+  id: string;
+  label: string;
+  subtitle: string;
+  via: TransportVia;
+  isConfiguredProvider: boolean;
+  providerSlug: string | null;
+  resolvedHost: string | null;
+  isTunFakeIp: boolean;
+  activeConnCount: number;
+  routedReqCount: number;
+  totalTxBytes: number;
+  totalRxBytes: number;
+}
+
+export interface AppGroupNode {
+  id: string;
+  name: string;
+  pids: number[];
+  primaryVia: TransportVia;
+  primaryTarget: string;
+  extraTargetCount: number;
+  activeConnCount: number;
+  routedReqCount: number;
+  txBytesPerSec: number;
+  rxBytesPerSec: number;
+  totalTxBytes: number;
+  totalRxBytes: number;
+  cpuUsagePct: number;
+  memoryMb: number;
+  anyStopped: boolean;
+  isDockerStack: boolean;
+  chainSummary: string[];
+  hasChainedBlock: boolean;
+  pipelineBlocks: PipelineBlock[];
+  burstTxBytes10s: number;
+  burstAlert: boolean;
+}
+
+export interface NetworkInterfaceStat {
+  name: string;
+  txBytesPerSec: number;
+  rxBytesPerSec: number;
+  isTunProxy: boolean;
+}
+
+export interface ApiTrafficRecord {
+  id: string;
+  timestampMs: number;
+  providerSlug: string;
+  providerName: string;
+  method: string;
+  path: string;
+  model: string | null;
+  reqBytes: number;
+  respBytes: number;
+  status: number;
+  latencyMs: number;
+  blocked: boolean;
+  inFlight: boolean;
+  flags: string[];
+}
+
+export interface MonitorSnapshot {
+  listenAddr: string;
+  updatedAtMs: number;
+  totalTxBytesPerSec: number;
+  totalRxBytesPerSec: number;
+  inFlightCount: number;
+  dockerAvailable: boolean;
+  activeContainerCount: number;
+  blockedTargets: string[];
+  burstThresholdMb: number;
+  autoFreezeOnBurst: boolean;
+  appGroups: AppGroupNode[];
+  interfaceStats: NetworkInterfaceStat[];
+  processes: ProcessNode[];
+  endpoints: EndpointNode[];
+  connections: ConnectionEdge[];
+  recentTraffic: ApiTrafficRecord[];
+  providers: RoutingProvider[];
+}
+
+export interface UpsertProviderInput {
+  slug: string;
+  name: string;
+  protocol: ProtocolKind;
+  upstreamUrl: string;
+  isDefault: boolean;
+  blockOnSecret: boolean;
+}
