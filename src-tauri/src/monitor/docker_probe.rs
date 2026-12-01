@@ -1343,6 +1343,8 @@ fn is_docker_connect_already_resolved(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("no such container")
         || lower.contains("no such network")
+        || (lower.contains("network") && lower.contains("not found"))
+        || (lower.contains("container") && lower.contains("not found"))
         || lower.contains("already exists in network")
         || lower.contains("already attached")
 }
@@ -2009,5 +2011,21 @@ exit 0
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_docker_connect_network_not_found_treated_as_resolved() {
+        assert!(is_docker_connect_already_resolved(
+            "Error response from daemon: network my-old-net not found"
+        ));
+        assert!(is_docker_connect_already_resolved(
+            "Error response from daemon: No such network: old-net"
+        ));
+        assert!(is_docker_connect_already_resolved(
+            "Error response from daemon: container 1234567890ab not found"
+        ));
+        assert!(!is_docker_connect_already_resolved(
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+        ));
     }
 }

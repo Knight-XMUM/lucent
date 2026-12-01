@@ -275,13 +275,23 @@ impl ControlJournal {
     }
 
     /// Lock-free disk read used by emergency panic teardown when an in-memory mutex may be held by the panicking thread.
+    /// Verifies that the persisted WAL actually belongs to the current Lucent process (`owner_pid` and `owner_start_time`)
+    /// so an emergency hook can never touch another instance's records.
     pub fn read_disk_for_emergency(&self) -> Option<PersistedControls> {
         let path = self.path.as_ref()?;
         if !path.is_file() {
             return None;
         }
         let raw = fs::read_to_string(path).ok()?;
-        serde_json::from_str(&raw).ok()
+        let parsed: PersistedControls = serde_json::from_str(&raw).ok()?;
+        if parsed.owner_pid != std::process::id() {
+            return None;
+        }
+        let cur_st = current_process_start_time();
+        if parsed.owner_start_time != 0 && cur_st != 0 && parsed.owner_start_time != cur_st {
+            return None;
+        }
+        Some(parsed)
     }
 
     pub fn snapshot_controls(&self) -> PersistedControls {
@@ -554,6 +564,53 @@ mod tests {
             .expect("WAL should recover once owner PID has exited");
         assert_eq!(recovered.owner_pid, owner_pid);
         assert_eq!(recovered.stopped_processes.len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_read_disk_for_emergency_verifies_current_owner_identity() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lucent-emergency-owner-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let wal_path = tmp_dir.join("active_controls.json");
+        let journal = ControlJournal::with_path(Some(wal_path.clone()));
+
+        // Foreign owner_pid WAL MUST be ignored during emergency restore
+        let foreign_wal = PersistedControls {
+            owner_pid: std::process::id().saturating_add(99999),
+            owner_start_time: 123456,
+            stopped_processes: vec![StoppedProcessRecord {
+                pid: 4242,
+                start_time: 1700000000,
+                name: "other".to_string(),
+                auto_frozen: false,
+                frozen_at_ms: 1,
+            }],
+            paused_containers: Vec::new(),
+            disconnected_networks: Vec::new(),
+        };
+        atomic_write_json_0600(&wal_path, &foreign_wal).unwrap();
+        assert!(
+            journal.read_disk_for_emergency().is_none(),
+            "emergency WAL read must ignore records owned by a different PID"
+        );
+
+        // Current owner_pid WAL is returned
+        journal.record_stopped_process(StoppedProcessRecord {
+            pid: 5151,
+            start_time: 1700000001,
+            name: "claude".to_string(),
+            auto_frozen: false,
+            frozen_at_ms: 2,
+        });
+        let owned = journal
+            .read_disk_for_emergency()
+            .expect("emergency WAL read should accept current process WAL");
+        assert_eq!(owned.owner_pid, std::process::id());
+        assert_eq!(owned.stopped_processes.len(), 1);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

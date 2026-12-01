@@ -168,7 +168,7 @@ pub fn run() {
         }));
     }
 
-    let app = builder
+    let app = match builder
         .manage(app_state)
         .setup(move |app| {
             // Defense-in-depth OS file lock (~/.lucent/lucent.lock) acquired ONLY in the winning primary instance
@@ -236,7 +236,14 @@ pub fn run() {
             probe_docker_connections,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Lucent Tauri application");
+    {
+        Ok(app) => app,
+        Err(err) => {
+            tracing::error!("Failed to initialize Lucent desktop application: {}", err);
+            eprintln!("Lucent failed to start: {}", err);
+            std::process::exit(1);
+        }
+    };
 
     app.run(move |_app_handle, event| {
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {

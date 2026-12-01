@@ -50,7 +50,9 @@ const ADMIN_MAX_BODY_BYTES: usize = 256 * 1024;
 
 const STREAM_BROADCAST_THROTTLE: Duration = Duration::from_millis(150);
 const PEER_ROUTE_TTL: Duration = Duration::from_secs(300);
-const DOCKER_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const DOCKER_RECOVERY_BASE_BACKOFF: Duration = Duration::from_secs(10);
+const DOCKER_RECOVERY_MAX_BACKOFF: Duration = Duration::from_secs(300);
+const DOCKER_RECOVERY_MAX_ATTEMPTS: u32 = 5;
 const SSE_EVENT_CHANNEL_CAPACITY: usize = 32;
 const PROXY_STREAM_CHANNEL_CAPACITY: usize = 64;
 
@@ -58,7 +60,9 @@ const PROXY_STREAM_CHANNEL_CAPACITY: usize = 64;
 struct PendingDockerRecovery {
     paused: Vec<PausedContainerRecord>,
     disconnected: Vec<DisconnectedNetworkRecord>,
-    last_attempt: Option<Instant>,
+    attempts: u32,
+    next_retry_at: Option<Instant>,
+    exhausted_logged: bool,
 }
 
 pub fn gateway_socket_addr() -> SocketAddr {
@@ -627,24 +631,38 @@ impl AppState {
                 if let Ok(mut pending) = self.pending_docker_recovery.write() {
                     pending.paused = rem_paused;
                     pending.disconnected = rem_disconn;
-                    pending.last_attempt = Some(Instant::now());
+                    pending.attempts = 1;
+                    pending.next_retry_at = Some(Instant::now() + DOCKER_RECOVERY_BASE_BACKOFF);
+                    pending.exhausted_logged = false;
                 }
             }
         }
     }
 
-    /// Retry any deferred Docker WAL recovery items once Docker becomes available.
+    /// Retry any deferred Docker WAL recovery items with exponential backoff and a max attempt cap.
     pub fn retry_pending_docker_recovery(&self, force: bool) {
         let (paused, disconnected) = {
-            let Ok(pending) = self.pending_docker_recovery.read() else {
+            let Ok(mut pending) = self.pending_docker_recovery.write() else {
                 return;
             };
             if pending.paused.is_empty() && pending.disconnected.is_empty() {
                 return;
             }
             if !force {
-                if let Some(last) = pending.last_attempt {
-                    if last.elapsed() < DOCKER_RECOVERY_RETRY_INTERVAL {
+                if pending.attempts >= DOCKER_RECOVERY_MAX_ATTEMPTS {
+                    if !pending.exhausted_logged {
+                        tracing::warn!(
+                            "Stopping automatic Docker WAL recovery after {} failed attempts ({} paused, {} disconnected); records remain preserved in WAL for next restart",
+                            pending.attempts,
+                            pending.paused.len(),
+                            pending.disconnected.len()
+                        );
+                        pending.exhausted_logged = true;
+                    }
+                    return;
+                }
+                if let Some(next_at) = pending.next_retry_at {
+                    if Instant::now() < next_at {
                         return;
                     }
                 }
@@ -679,11 +697,18 @@ impl AppState {
         if let Ok(mut pending) = self.pending_docker_recovery.write() {
             pending.paused = rem_paused;
             pending.disconnected = rem_disconn;
-            pending.last_attempt = if pending.paused.is_empty() && pending.disconnected.is_empty() {
-                None
+            if pending.paused.is_empty() && pending.disconnected.is_empty() {
+                pending.attempts = 0;
+                pending.next_retry_at = None;
+                pending.exhausted_logged = false;
             } else {
-                Some(Instant::now())
-            };
+                pending.attempts = pending.attempts.saturating_add(1);
+                let shift = pending.attempts.saturating_sub(1).min(5);
+                let delay = DOCKER_RECOVERY_BASE_BACKOFF
+                    .saturating_mul(1u32 << shift)
+                    .min(DOCKER_RECOVERY_MAX_BACKOFF);
+                pending.next_retry_at = Some(Instant::now() + delay);
+            }
         }
     }
 
