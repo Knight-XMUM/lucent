@@ -2,6 +2,7 @@ use crate::monitor::cmd_timeout::run_command_with_timeout;
 use crate::monitor::controls::{
     ControlJournal, DisconnectedNetworkRecord, PausedContainerRecord,
 };
+use crate::monitor::errors::DockerControlError;
 use crate::monitor::now_ms;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -292,11 +293,11 @@ impl DockerProbe {
     pub fn probe_container_tcp_on_demand(
         &self,
         container_ids: Option<&[String]>,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, DockerControlError> {
         let bin = self
             .docker_bin
             .as_ref()
-            .ok_or_else(|| "Docker binary not found on this host".to_string())?;
+            .ok_or(DockerControlError::NotInstalled)?;
 
         let need_refresh = self
             .cache
@@ -322,16 +323,14 @@ impl DockerProbe {
 
         if let Some(ids) = container_ids.filter(|ids| !ids.is_empty()) {
             for raw_id in ids {
-                let clean_id = validate_container_id(raw_id)?;
+                let clean_id = validate_container_id(raw_id)
+                    .map_err(|detail| DockerControlError::InvalidTarget { detail })?;
                 let matched = snapshot
                     .containers
                     .iter()
                     .find(|c| container_matches_id(c, &clean_id))
-                    .ok_or_else(|| {
-                        format!(
-                            "Container '{}' not found in active Docker snapshot",
-                            clean_id
-                        )
+                    .ok_or_else(|| DockerControlError::ContainerNotFound {
+                        id: clean_id.clone(),
                     })?;
                 if !matched.paused && seen.insert(matched.short_id.clone()) {
                     targets.push(matched.short_id.clone());
@@ -426,12 +425,16 @@ impl DockerProbe {
 
     /// Pause or unpause a Docker container (`docker pause` / `docker unpause`) with strict ID validation,
     /// 5s timeout, and WAL write-ahead journaling.
-    pub fn pause_container(&self, container_id: &str, pause: bool) -> Result<(), String> {
+    pub fn pause_container(
+        &self,
+        container_id: &str,
+        pause: bool,
+    ) -> Result<(), DockerControlError> {
         self.pause_container_inner(container_id, pause, false)
     }
 
     /// Pause a Docker container as an automatic burst-fuse action (`auto_frozen: true` in WAL).
-    pub fn pause_container_auto(&self, container_id: &str) -> Result<(), String> {
+    pub fn pause_container_auto(&self, container_id: &str) -> Result<(), DockerControlError> {
         self.pause_container_inner(container_id, true, true)
     }
 
@@ -440,12 +443,13 @@ impl DockerProbe {
         container_id: &str,
         pause: bool,
         auto_frozen: bool,
-    ) -> Result<(), String> {
-        let clean_id = validate_container_id(container_id)?;
+    ) -> Result<(), DockerControlError> {
+        let clean_id = validate_container_id(container_id)
+            .map_err(|detail| DockerControlError::InvalidTarget { detail })?;
         let bin = self
             .docker_bin
             .as_ref()
-            .ok_or_else(|| "Docker binary not found on this host".to_string())?;
+            .ok_or(DockerControlError::NotInstalled)?;
 
         self.ensure_snapshot_populated();
         let matched = self.resolve_in_snapshot(&clean_id);
@@ -456,10 +460,7 @@ impl DockerProbe {
 
         if pause {
             if matched.is_none() {
-                return Err(format!(
-                    "Container '{}' not found in active Docker snapshot",
-                    clean_id
-                ));
+                return Err(DockerControlError::ContainerNotFound { id: clean_id });
             }
 
             if let Some(ref journal) = self.journal {
@@ -480,7 +481,10 @@ impl DockerProbe {
                     if let Some(ref journal) = self.journal {
                         journal.remove_paused_container(&canonical_id);
                     }
-                    return Err(format!("Failed to run docker pause: {}", err));
+                    return Err(DockerControlError::from_spawn_or_timeout(
+                        "docker pause",
+                        err,
+                    ));
                 }
             };
 
@@ -489,7 +493,7 @@ impl DockerProbe {
                     journal.remove_paused_container(&canonical_id);
                 }
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(format!("docker pause failed: {}", stderr));
+                return Err(DockerControlError::from_cli_stderr("docker pause", &stderr));
             }
 
             if let Ok(mut guard) = self.paused_containers.write() {
@@ -502,10 +506,7 @@ impl DockerProbe {
                 .map(|g| g.contains(&canonical_id))
                 .unwrap_or(false);
             if matched.is_none() && !is_tracked {
-                return Err(format!(
-                    "Container '{}' not found in active Docker snapshot or paused state",
-                    clean_id
-                ));
+                return Err(DockerControlError::ContainerNotFound { id: clean_id });
             }
 
             let output = run_command_with_timeout(
@@ -513,11 +514,14 @@ impl DockerProbe {
                 &["unpause", &canonical_id],
                 DOCKER_CONTROL_TIMEOUT,
             )
-            .map_err(|e| format!("Failed to run docker unpause: {}", e))?;
+            .map_err(|e| DockerControlError::from_spawn_or_timeout("docker unpause", e))?;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(format!("docker unpause failed: {}", stderr));
+                return Err(DockerControlError::from_cli_stderr(
+                    "docker unpause",
+                    &stderr,
+                ));
             }
 
             if let Ok(mut guard) = self.paused_containers.write() {
@@ -538,12 +542,13 @@ impl DockerProbe {
         &self,
         container_id: &str,
         disconnect: bool,
-    ) -> Result<(), String> {
-        let clean_id = validate_container_id(container_id)?;
+    ) -> Result<(), DockerControlError> {
+        let clean_id = validate_container_id(container_id)
+            .map_err(|detail| DockerControlError::InvalidTarget { detail })?;
         let bin = self
             .docker_bin
             .as_ref()
-            .ok_or_else(|| "Docker binary not found on this host".to_string())?;
+            .ok_or(DockerControlError::NotInstalled)?;
 
         self.ensure_snapshot_populated();
         let matched = self.resolve_in_snapshot(&clean_id);
@@ -554,16 +559,14 @@ impl DockerProbe {
 
         if disconnect {
             let Some(info) = matched else {
-                return Err(format!(
-                    "Container '{}' not found in active Docker snapshot",
-                    clean_id
-                ));
+                return Err(DockerControlError::ContainerNotFound { id: clean_id });
             };
 
             let raw_net_name = info
                 .primary_network
                 .unwrap_or_else(|| "bridge".to_string());
-            let net_name = validate_network_name(&raw_net_name)?;
+            let net_name = validate_network_name(&raw_net_name)
+                .map_err(|detail| DockerControlError::InvalidTarget { detail })?;
 
             if let Some(ref journal) = self.journal {
                 journal.record_disconnected_network(DisconnectedNetworkRecord {
@@ -583,7 +586,10 @@ impl DockerProbe {
                     if let Some(ref journal) = self.journal {
                         journal.remove_disconnected_network(&canonical_id);
                     }
-                    return Err(format!("Failed to run docker network disconnect: {}", err));
+                    return Err(DockerControlError::from_spawn_or_timeout(
+                        "docker network disconnect",
+                        err,
+                    ));
                 }
             };
 
@@ -592,7 +598,10 @@ impl DockerProbe {
                     journal.remove_disconnected_network(&canonical_id);
                 }
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(format!("docker network disconnect failed: {}", stderr));
+                return Err(DockerControlError::from_cli_stderr(
+                    "docker network disconnect",
+                    &stderr,
+                ));
             }
 
             if let Ok(mut guard) = self.disconnected_networks.write() {
@@ -605,25 +614,28 @@ impl DockerProbe {
                 .ok()
                 .and_then(|g| g.get(&canonical_id).cloned());
             if matched.is_none() && tracked_net.is_none() {
-                return Err(format!(
-                    "Container '{}' not found in active Docker snapshot or disconnected state",
-                    clean_id
-                ));
+                return Err(DockerControlError::ContainerNotFound { id: clean_id });
             }
 
             let raw_net_name = tracked_net.unwrap_or_else(|| "bridge".to_string());
-            let net_name = validate_network_name(&raw_net_name)?;
+            let net_name = validate_network_name(&raw_net_name)
+                .map_err(|detail| DockerControlError::InvalidTarget { detail })?;
 
             let output = run_command_with_timeout(
                 bin.as_os_str(),
                 &["network", "connect", &net_name, &canonical_id],
                 DOCKER_CONTROL_TIMEOUT,
             )
-            .map_err(|e| format!("Failed to run docker network connect: {}", e))?;
+            .map_err(|e| {
+                DockerControlError::from_spawn_or_timeout("docker network connect", e)
+            })?;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(format!("docker network connect failed: {}", stderr));
+                return Err(DockerControlError::from_cli_stderr(
+                    "docker network connect",
+                    &stderr,
+                ));
             }
 
             if let Ok(mut guard) = self.disconnected_networks.write() {

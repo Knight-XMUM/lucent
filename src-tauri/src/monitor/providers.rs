@@ -1,3 +1,4 @@
+use crate::monitor::errors::ProviderError;
 use crate::monitor::{ProtocolKind, RoutingProvider, UpsertProviderInput, LISTEN_ADDR};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -127,27 +128,32 @@ impl ProviderRegistry {
             .cloned()
     }
 
-    pub fn upsert(&self, input: UpsertProviderInput) -> Result<Vec<RoutingProvider>, String> {
+    pub fn upsert(&self, input: UpsertProviderInput) -> Result<Vec<RoutingProvider>, ProviderError> {
         let slug = normalize_slug(&input.slug);
         if slug.is_empty() {
-            return Err("Provider slug cannot be empty".to_string());
+            return Err(ProviderError::InvalidSlug);
         }
         let upstream = input.upstream_url.trim().trim_end_matches('/').to_string();
-        let parsed = Url::parse(&upstream)
-            .map_err(|err| format!("Invalid upstreamUrl '{}': {}", upstream, err))?;
+        let parsed = Url::parse(&upstream).map_err(|err| ProviderError::InvalidUrl {
+            detail: format!("Invalid upstreamUrl '{}': {}", upstream, err),
+        })?;
         if !matches!(parsed.scheme(), "http" | "https") {
-            return Err("upstreamUrl must use http:// or https://".to_string());
+            return Err(ProviderError::InvalidUrl {
+                detail: "upstreamUrl must use http:// or https://".to_string(),
+            });
         }
         if parsed.host_str().map(|h| h.is_empty()).unwrap_or(true) {
-            return Err("upstreamUrl must include a non-empty host".to_string());
+            return Err(ProviderError::InvalidUrl {
+                detail: "upstreamUrl must include a non-empty host".to_string(),
+            });
         }
 
         let current_listen = self.current_listen_addr();
         if is_self_loop_url(&upstream, &current_listen) {
-            return Err(format!(
-                "Refusing self-loop upstreamUrl pointing to Lucent router ({}): {}",
-                current_listen, upstream
-            ));
+            return Err(ProviderError::SelfLoop {
+                listen_addr: current_listen,
+                upstream,
+            });
         }
 
         let name = if input.name.trim().is_empty() {
@@ -159,7 +165,9 @@ impl ProviderRegistry {
         let mut guard = self
             .providers
             .write()
-            .map_err(|_| "provider registry lock poisoned".to_string())?;
+            .map_err(|_| ProviderError::SaveFailed {
+                detail: "provider registry lock poisoned".to_string(),
+            })?;
 
         if input.is_default {
             for p in guard.iter_mut() {
@@ -603,7 +611,11 @@ mod tests {
                 block_on_secret: false,
             })
             .expect_err("self-loop upsert must fail");
-        assert!(err.contains("self-loop"));
+        assert!(
+            matches!(err, ProviderError::SelfLoop { .. }),
+            "expected SelfLoop, got {:?}",
+            err
+        );
 
         // Invalid URL scheme or missing host must be rejected
         assert!(reg

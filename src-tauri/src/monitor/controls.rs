@@ -113,6 +113,18 @@ impl SingleInstanceLock {
     }
 }
 
+impl Drop for SingleInstanceLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: Valid open file descriptor owned by this lock; explicitly unlock before close
+            // so transient concurrent fork() in other threads cannot delay lock release.
+            let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoppedProcessRecord {

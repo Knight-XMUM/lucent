@@ -22,7 +22,7 @@ fn upsert_provider(
     state
         .providers
         .upsert(input)
-        .map_err(|raw| AppError::from_provider_error(&raw))?;
+        .map_err(|err| AppError::from_provider_error(&err))?;
     Ok(state.broadcast_now())
 }
 
@@ -47,7 +47,7 @@ fn set_process_stopped(
     state
         .os_probe
         .set_process_stopped(pid, stopped)
-        .map_err(|raw| AppError::from_process_error(Some(pid), stopped, &raw))?;
+        .map_err(|err| AppError::from_proc_error(stopped, &err))?;
     if !stopped {
         state.clear_auto_frozen_for_pid(pid);
     }
@@ -86,7 +86,13 @@ async fn probe_docker_connections(
     let app_state = state.inner().clone();
     tokio::task::spawn_blocking(move || app_state.probe_docker_connections(container_ids))
         .await
-        .map_err(|err| AppError::internal("探测容器连接任务意外中断。", err.to_string()))?
+        .map_err(|err| {
+            AppError::internal(
+                "探测容器连接任务意外中断。",
+                "Docker container probe task was interrupted unexpectedly.",
+                err.to_string(),
+            )
+        })?
 }
 
 async fn wait_for_termination_signal() {

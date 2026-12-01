@@ -4,6 +4,7 @@ use crate::monitor::app_signatures::{classify_destination_fallback, match_proces
 use crate::monitor::cmd_timeout::run_command_with_timeout;
 use crate::monitor::controls::{ControlJournal, StoppedProcessRecord};
 use crate::monitor::docker_probe::{ContainerInfo, DockerProbe, DockerSnapshot};
+use crate::monitor::errors::ProcControlError;
 use crate::monitor::net_rates::PidNetRate;
 use crate::monitor::providers::{extract_host_from_url, normalize_slug};
 use crate::monitor::{
@@ -819,23 +820,23 @@ impl OsProbe {
     }
 
     /// Send real SIGSTOP / SIGCONT to a validated, tracked OS PID (macOS/Unix), with WAL persistence and `start_time` reuse protection.
-    pub fn set_process_stopped(&self, pid: u32, stopped: bool) -> Result<(), String> {
+    pub fn set_process_stopped(&self, pid: u32, stopped: bool) -> Result<(), ProcControlError> {
         self.set_process_stopped_inner(pid, stopped, false)
     }
 
     /// Freeze a validated, tracked OS PID via SIGSTOP as an automatic burst-fuse action (`auto_frozen = true` in WAL).
-    pub fn set_process_stopped_auto(&self, pid: u32) -> Result<(), String> {
+    pub fn set_process_stopped_auto(&self, pid: u32) -> Result<(), ProcControlError> {
         self.set_process_stopped_inner(pid, true, true)
     }
 
     fn inspect_live_process_with_parents(
         &self,
         pid: u32,
-    ) -> Result<(Option<LiveProcCheck>, HashMap<u32, u32>), String> {
+    ) -> Result<(Option<LiveProcCheck>, HashMap<u32, u32>), ProcControlError> {
         let mut sys = self
             .system
             .write()
-            .map_err(|_| "Failed to acquire OS process lock".to_string())?;
+            .map_err(|_| ProcControlError::LockPoisoned)?;
         sys.refresh_processes(ProcessesToUpdate::All);
 
         let parent_map: HashMap<u32, u32> = sys
@@ -866,26 +867,32 @@ impl OsProbe {
         pid: u32,
         stopped: bool,
         auto_frozen: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), ProcControlError> {
         let self_pid = std::process::id();
         if pid == self_pid || pid <= 1 {
-            return Err("Refusing to signal self or system init PID".to_string());
+            return Err(ProcControlError::ProtectedSystem {
+                pid,
+                detail: "self or system init PID".to_string(),
+            });
         }
 
         if stopped {
             let (live_opt, parent_map) = self.inspect_live_process_with_parents(pid)?;
-            let live = live_opt.ok_or_else(|| format!("Target PID {} does not exist", pid))?;
+            let live = live_opt.ok_or(ProcControlError::NotFound { pid })?;
 
             let ancestors = collect_ancestor_pids(&parent_map, self_pid);
             if ancestors.contains(&pid) {
-                return Err(format!("Refusing to stop ancestor PID {} of Lucent", pid));
+                return Err(ProcControlError::ProtectedSystem {
+                    pid,
+                    detail: "ancestor of Lucent".to_string(),
+                });
             }
             let descendants = collect_self_lineage_pids(&parent_map, self_pid, &[]);
             if descendants.contains(&pid) {
-                return Err(format!(
-                    "Refusing to stop Lucent or descendant PID {}",
-                    pid
-                ));
+                return Err(ProcControlError::ProtectedSystem {
+                    pid,
+                    detail: "Lucent or descendant PID".to_string(),
+                });
             }
 
             #[cfg(unix)]
@@ -895,25 +902,25 @@ impl OsProbe {
                 match live.uid {
                     Some(proc_uid) if proc_uid == my_euid => {}
                     Some(proc_uid) => {
-                        return Err(format!(
-                            "Refusing to stop PID {} owned by UID {} (current UID {})",
-                            pid, proc_uid, my_euid
-                        ));
+                        return Err(ProcControlError::UidMismatch {
+                            pid,
+                            detail: format!("owned by UID {} (current UID {})", proc_uid, my_euid),
+                        });
                     }
                     None => {
-                        return Err(format!(
-                            "Refusing to stop PID {}: unable to verify process UID",
-                            pid
-                        ));
+                        return Err(ProcControlError::UidMismatch {
+                            pid,
+                            detail: "unable to verify process UID".to_string(),
+                        });
                     }
                 }
             }
 
             if is_critical_system_process(&live.name, &live.exe_path) {
-                return Err(format!(
-                    "Refusing to stop critical OS/system process '{}' (PID {})",
-                    live.name, pid
-                ));
+                return Err(ProcControlError::ProtectedSystem {
+                    pid,
+                    detail: format!("critical OS/system process '{}'", live.name),
+                });
             }
 
             let tracked = self
@@ -921,18 +928,10 @@ impl OsProbe {
                 .read()
                 .ok()
                 .and_then(|g| g.get(&pid).cloned())
-                .ok_or_else(|| {
-                    format!(
-                        "Refusing to stop untracked PID {} (must be an actively monitored process)",
-                        pid
-                    )
-                })?;
+                .ok_or(ProcControlError::Untracked { pid })?;
 
             if tracked.start_time != live.start_time {
-                return Err(format!(
-                    "Refusing to stop PID {}: process identity changed (PID reused)",
-                    pid
-                ));
+                return Err(ProcControlError::PidReused { pid });
             }
 
             #[cfg(unix)]
@@ -954,7 +953,10 @@ impl OsProbe {
                     if let Some(ref journal) = self.journal {
                         journal.remove_stopped_process(pid);
                     }
-                    return Err(format!("Failed to stop PID {}: {}", pid, err));
+                    return Err(ProcControlError::SignalFailed {
+                        pid,
+                        detail: err.to_string(),
+                    });
                 }
                 if let Ok(mut guard) = self.stopped_pids.write() {
                     guard.insert(pid, record);
@@ -965,7 +967,7 @@ impl OsProbe {
             #[cfg(not(unix))]
             {
                 let _ = auto_frozen;
-                Err("OS process SIGSTOP/SIGCONT is not supported on Windows".to_string())
+                Err(ProcControlError::UnsupportedPlatform)
             }
         } else {
             let existing_rec = self
@@ -980,7 +982,7 @@ impl OsProbe {
                     let mut sys = self
                         .system
                         .write()
-                        .map_err(|_| "Failed to acquire OS process lock".to_string())?;
+                        .map_err(|_| ProcControlError::LockPoisoned)?;
                     sys.refresh_processes(ProcessesToUpdate::Some(&[target]));
                     sys.process(target).map(|p| p.start_time())
                 };
@@ -1009,7 +1011,10 @@ impl OsProbe {
                     if rc != 0 {
                         let err = std::io::Error::last_os_error();
                         if err.raw_os_error() != Some(libc::ESRCH) {
-                            return Err(format!("Failed to resume PID {}: {}", pid, err));
+                            return Err(ProcControlError::SignalFailed {
+                                pid,
+                                detail: err.to_string(),
+                            });
                         }
                     }
                     if let Ok(mut guard) = self.stopped_pids.write() {
@@ -1023,25 +1028,27 @@ impl OsProbe {
 
                 #[cfg(not(unix))]
                 {
-                    Err("OS process SIGSTOP/SIGCONT is not supported on Windows".to_string())
+                    Err(ProcControlError::UnsupportedPlatform)
                 }
             } else {
                 // PID is not in stopped_pids: only allow SIGCONT if tracked with matching start_time,
                 // passes lineage/UID/non-system checks, AND is currently in OS ProcessStatus::Stop.
                 let (live_opt, parent_map) = self.inspect_live_process_with_parents(pid)?;
-                let live =
-                    live_opt.ok_or_else(|| format!("Target PID {} does not exist", pid))?;
+                let live = live_opt.ok_or(ProcControlError::NotFound { pid })?;
 
                 let ancestors = collect_ancestor_pids(&parent_map, self_pid);
                 if ancestors.contains(&pid) {
-                    return Err(format!("Refusing to signal ancestor PID {} of Lucent", pid));
+                    return Err(ProcControlError::ProtectedSystem {
+                        pid,
+                        detail: "ancestor of Lucent".to_string(),
+                    });
                 }
                 let descendants = collect_self_lineage_pids(&parent_map, self_pid, &[]);
                 if descendants.contains(&pid) {
-                    return Err(format!(
-                        "Refusing to signal Lucent or descendant PID {}",
-                        pid
-                    ));
+                    return Err(ProcControlError::ProtectedSystem {
+                        pid,
+                        detail: "Lucent or descendant PID".to_string(),
+                    });
                 }
 
                 #[cfg(unix)]
@@ -1051,25 +1058,28 @@ impl OsProbe {
                     match live.uid {
                         Some(proc_uid) if proc_uid == my_euid => {}
                         Some(proc_uid) => {
-                            return Err(format!(
-                                "Refusing to resume PID {} owned by UID {} (current UID {})",
-                                pid, proc_uid, my_euid
-                            ));
+                            return Err(ProcControlError::UidMismatch {
+                                pid,
+                                detail: format!(
+                                    "owned by UID {} (current UID {})",
+                                    proc_uid, my_euid
+                                ),
+                            });
                         }
                         None => {
-                            return Err(format!(
-                                "Refusing to resume PID {}: unable to verify process UID",
-                                pid
-                            ));
+                            return Err(ProcControlError::UidMismatch {
+                                pid,
+                                detail: "unable to verify process UID".to_string(),
+                            });
                         }
                     }
                 }
 
                 if is_critical_system_process(&live.name, &live.exe_path) {
-                    return Err(format!(
-                        "Refusing to resume critical OS/system process '{}' (PID {})",
-                        live.name, pid
-                    ));
+                    return Err(ProcControlError::ProtectedSystem {
+                        pid,
+                        detail: format!("critical OS/system process '{}'", live.name),
+                    });
                 }
 
                 let tracked = self
@@ -1077,25 +1087,14 @@ impl OsProbe {
                     .read()
                     .ok()
                     .and_then(|g| g.get(&pid).cloned())
-                    .ok_or_else(|| {
-                        format!(
-                            "Refusing to resume untracked PID {} (not stopped by Lucent)",
-                            pid
-                        )
-                    })?;
+                    .ok_or(ProcControlError::Untracked { pid })?;
 
                 if tracked.start_time != live.start_time {
-                    return Err(format!(
-                        "Refusing to resume PID {}: process identity changed (PID reused)",
-                        pid
-                    ));
+                    return Err(ProcControlError::PidReused { pid });
                 }
 
                 if !live.is_stopped_os {
-                    return Err(format!(
-                        "Refusing to resume PID {}: process is not currently stopped",
-                        pid
-                    ));
+                    return Err(ProcControlError::NotStopped { pid });
                 }
 
                 #[cfg(unix)]
@@ -1104,7 +1103,10 @@ impl OsProbe {
                     let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
                     if rc != 0 {
                         let err = std::io::Error::last_os_error();
-                        return Err(format!("Failed to resume PID {}: {}", pid, err));
+                        return Err(ProcControlError::SignalFailed {
+                            pid,
+                            detail: err.to_string(),
+                        });
                     }
                     if let Some(ref journal) = self.journal {
                         journal.remove_stopped_process(pid);
@@ -1114,7 +1116,7 @@ impl OsProbe {
 
                 #[cfg(not(unix))]
                 {
-                    Err("OS process SIGSTOP/SIGCONT is not supported on Windows".to_string())
+                    Err(ProcControlError::UnsupportedPlatform)
                 }
             }
         }
@@ -2977,7 +2979,11 @@ mod tests {
         let err = probe
             .set_process_stopped(child_pid, true)
             .expect_err("direct child must be rejected as descendant");
-        assert!(err.contains("descendant"));
+        assert!(
+            matches!(err, ProcControlError::ProtectedSystem { .. }),
+            "expected ProtectedSystem, got {:?}",
+            err
+        );
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -3005,7 +3011,11 @@ mod tests {
         let err = probe
             .set_process_stopped(pid, true)
             .expect_err("untracked PID must be rejected");
-        assert!(err.contains("untracked"));
+        assert!(
+            matches!(err, ProcControlError::Untracked { .. }),
+            "expected Untracked, got {:?}",
+            err
+        );
 
         // Register real identity and auto-freeze
         probe

@@ -2,7 +2,7 @@ use crate::monitor::controls::{
     ControlJournal, DisconnectedNetworkRecord, PausedContainerRecord,
 };
 use crate::monitor::docker_probe::DockerProbe;
-use crate::monitor::errors::AppError;
+use crate::monitor::errors::{AppError, ProcControlError};
 use crate::monitor::net_rates::NetRateCollector;
 use crate::monitor::os_probe::{extract_port_from_addr, OsProbe};
 use crate::monitor::providers::{extract_host_from_url, is_self_loop_url, ProviderRegistry};
@@ -424,15 +424,16 @@ impl AppState {
                     .strip_prefix("pid:")
                     .unwrap_or(&action.target_id);
                 let pid: u32 = raw.parse().map_err(|_| {
-                    AppError::from_process_error(
-                        None,
+                    AppError::from_proc_error(
                         action.enable,
-                        &format!("Invalid PID target: {}", action.target_id),
+                        &ProcControlError::InvalidPid {
+                            detail: action.target_id.clone(),
+                        },
                     )
                 })?;
                 self.os_probe
                     .set_process_stopped(pid, action.enable)
-                    .map_err(|err| AppError::from_process_error(Some(pid), action.enable, &err))?;
+                    .map_err(|err| AppError::from_proc_error(action.enable, &err))?;
                 if !action.enable {
                     if let Some(ref gid) = action.app_group_id {
                         if let Ok(mut b) = self.burst_tracker.write() {
@@ -444,10 +445,14 @@ impl AppState {
                 }
             }
             ChainHopActionKind::DockerPause => {
-                let label = if action.enable { "暂停容器" } else { "恢复容器" };
+                let (label_zh, label_en) = if action.enable {
+                    ("暂停容器", "pause container")
+                } else {
+                    ("恢复容器", "unpause container")
+                };
                 self.docker_probe
                     .pause_container(&action.target_id, action.enable)
-                    .map_err(|err| AppError::from_docker_error(label, &err))?;
+                    .map_err(|err| AppError::from_docker_error(label_zh, label_en, &err))?;
                 if !action.enable {
                     if let Some(ref gid) = action.app_group_id {
                         if let Ok(mut b) = self.burst_tracker.write() {
@@ -457,14 +462,14 @@ impl AppState {
                 }
             }
             ChainHopActionKind::DockerNetDisconnect => {
-                let label = if action.enable {
-                    "断开容器网络"
+                let (label_zh, label_en) = if action.enable {
+                    ("断开容器网络", "disconnect container network")
                 } else {
-                    "恢复容器网络"
+                    ("恢复容器网络", "reconnect container network")
                 };
                 self.docker_probe
                     .set_network_disconnected(&action.target_id, action.enable)
-                    .map_err(|err| AppError::from_docker_error(label, &err))?;
+                    .map_err(|err| AppError::from_docker_error(label_zh, label_en, &err))?;
             }
             ChainHopActionKind::RouterBlockTarget => {
                 self.set_target_blocked(&action.target_id, action.enable);
@@ -490,12 +495,7 @@ impl AppState {
                 });
 
                 let Some(block) = target_block else {
-                    return Err(AppError::new(
-                        "PIPELINE_NOT_FOUND",
-                        "未找到对应的活跃链路，可能该连接刚刚已断开。",
-                        "请刷新界面查看当前活跃连接后再试。",
-                        format!("No matching pipeline block found for target '{}'", action.target_id),
-                    ));
+                    return Err(AppError::pipeline_not_found(&action.target_id));
                 };
 
                 // Priority order:
@@ -510,10 +510,14 @@ impl AppState {
                         None
                     }
                 }) {
-                    let label = if action.enable { "暂停容器" } else { "恢复容器" };
+                    let (label_zh, label_en) = if action.enable {
+                        ("暂停容器", "pause container")
+                    } else {
+                        ("恢复容器", "unpause container")
+                    };
                     self.docker_probe
                         .pause_container(cid, action.enable)
-                        .map_err(|err| AppError::from_docker_error(label, &err))?;
+                        .map_err(|err| AppError::from_docker_error(label_zh, label_en, &err))?;
                 } else if let Some(target) = block
                     .hops
                     .iter()
@@ -544,7 +548,7 @@ impl AppState {
                 }) {
                     self.os_probe
                         .set_process_stopped(pid, action.enable)
-                        .map_err(|err| AppError::from_process_error(Some(pid), action.enable, &err))?;
+                        .map_err(|err| AppError::from_proc_error(action.enable, &err))?;
                 } else if let Some(pid) = block.hops.iter().find_map(|h| {
                     if h.kind == HopKind::HostProcess {
                         h.pid
@@ -554,14 +558,9 @@ impl AppState {
                 }) {
                     self.os_probe
                         .set_process_stopped(pid, action.enable)
-                        .map_err(|err| AppError::from_process_error(Some(pid), action.enable, &err))?;
+                        .map_err(|err| AppError::from_proc_error(action.enable, &err))?;
                 } else {
-                    return Err(AppError::new(
-                        "PIPELINE_NO_CONTROLLABLE_HOP",
-                        "该条链路当前没有可执行阻断或暂停的控制节点。",
-                        "请稍等请求发出后再试，或在下钻视图中单独操作具体进程。",
-                        format!("Pipeline block '{}' has no controllable hop", block.id),
-                    ));
+                    return Err(AppError::pipeline_no_controllable_hop(&block.id));
                 }
 
                 if !action.enable {
@@ -736,7 +735,7 @@ impl AppState {
     ) -> Result<MonitorSnapshot, AppError> {
         self.docker_probe
             .probe_container_tcp_on_demand(container_ids.as_deref())
-            .map_err(|err| AppError::from_docker_error("探测容器连接", &err))?;
+            .map_err(|err| AppError::from_docker_error("探测容器连接", "probe container connections", &err))?;
         Ok(self.refresh_os_sync())
     }
 
@@ -996,9 +995,15 @@ impl AppState {
         let mut frozen_failed: Vec<String> = unfreezable_groups;
 
         for (gid, target) in freeze_candidates {
-            let res = match &target {
-                AutoFrozenTarget::Process(pid) => self.os_probe.set_process_stopped_auto(*pid),
-                AutoFrozenTarget::Container(cid) => self.docker_probe.pause_container_auto(cid),
+            let res: Result<(), String> = match &target {
+                AutoFrozenTarget::Process(pid) => self
+                    .os_probe
+                    .set_process_stopped_auto(*pid)
+                    .map_err(|e| e.to_string()),
+                AutoFrozenTarget::Container(cid) => self
+                    .docker_probe
+                    .pause_container_auto(cid)
+                    .map_err(|e| e.to_string()),
             };
             match res {
                 Ok(()) => frozen_ok.push((gid, target)),
@@ -1529,7 +1534,7 @@ async fn monitor_stop_process(
         }
         Err(err) => admin_error_response(
             StatusCode::BAD_REQUEST,
-            AppError::from_process_error(Some(payload.pid), payload.stopped, &err),
+            AppError::from_proc_error(payload.stopped, &err),
         ),
     }
 }
@@ -1574,7 +1579,11 @@ async fn monitor_probe_docker(
         Ok(Err(err)) => admin_error_response(StatusCode::BAD_REQUEST, err),
         Err(err) => admin_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            AppError::internal("探测容器连接任务意外中断。", err.to_string()),
+            AppError::internal(
+                "探测容器连接任务意外中断。",
+                "Docker container probe task was interrupted unexpectedly.",
+                err.to_string(),
+            ),
         ),
     }
 }
@@ -1715,9 +1724,10 @@ async fn proxy_default_inner(
         match state.providers.default_provider() {
             Some(p) => p,
             None => {
+                // Permanent configuration error: return 4xx (not 5xx) so AI SDKs do not retry fruitlessly
                 return protocol_error_response(
                     inferred,
-                    StatusCode::BAD_GATEWAY,
+                    StatusCode::BAD_REQUEST,
                     &AppError::no_default_provider(),
                 );
             }
@@ -1755,12 +1765,12 @@ async fn forward_transparent(
     incoming_headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    // Self-loop protection: reject direct loop to our bound listen address or matching instance guard
+    // Self-loop protection: permanent misconfiguration -> return 400 Bad Request (non-retriable by AI SDKs)
     let current_listen = state.actual_listen_addr();
     if is_self_loop_url(target_url, &current_listen) {
         return protocol_error_response(
             protocol,
-            StatusCode::LOOP_DETECTED,
+            StatusCode::BAD_REQUEST,
             &AppError::proxy_self_loop(provider_slug, &current_listen),
         );
     }
@@ -1772,7 +1782,7 @@ async fn forward_transparent(
         if guard_val.trim() == state.instance_id {
             return protocol_error_response(
                 protocol,
-                StatusCode::LOOP_DETECTED,
+                StatusCode::BAD_REQUEST,
                 &AppError::proxy_self_loop(provider_slug, &current_listen),
             );
         }
@@ -2145,7 +2155,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_x_target_upstream_forbidden_strict_x_provider_and_loop_guard_508() {
+    async fn test_x_target_upstream_forbidden_strict_x_provider_and_loop_guard_400() {
         let state = Arc::new(AppState::for_test());
         let app = build_router(state.clone());
 
@@ -2179,7 +2189,7 @@ mod tests {
             .unwrap();
         assert_eq!(r_unknown.status(), StatusCode::NOT_FOUND);
 
-        // Matching x-lucent-loop-guard -> 508 Loop Detected
+        // Matching x-lucent-loop-guard -> 400 Bad Request (permanent config error, non-retriable by AI SDKs)
         let r_loop = app
             .oneshot(
                 axum::http::Request::builder()
@@ -2191,7 +2201,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r_loop.status(), StatusCode::LOOP_DETECTED);
+        assert_eq!(r_loop.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            r_loop
+                .headers()
+                .get("x-lucent-error-code")
+                .and_then(|v| v.to_str().ok()),
+            Some("PROVIDER_SELF_LOOP")
+        );
     }
 
     #[test]

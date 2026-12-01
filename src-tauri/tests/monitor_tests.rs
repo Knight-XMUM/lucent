@@ -1364,9 +1364,9 @@ async fn test_dynamic_port_self_loop_detection() {
             block_on_secret: false,
         })
         .expect_err("upsert must reject self-loop URL on bound port 3426");
-    assert!(upsert_err.to_lowercase().contains("self-loop"));
+    assert!(upsert_err.to_string().to_lowercase().contains("self-loop"));
 
-    // Runtime self-loop detection via matching x-lucent-loop-guard -> 508 Loop Detected
+    // Runtime self-loop detection via matching x-lucent-loop-guard -> 400 Bad Request (non-retriable 4xx)
     let router = build_router(state.clone());
     let loop_hdr_req = axum::http::Request::builder()
         .method(Method::POST)
@@ -1375,9 +1375,16 @@ async fn test_dynamic_port_self_loop_detection() {
         .body(Body::from(r#"{"model":"gpt-4o"}"#))
         .unwrap();
     let loop_hdr_resp = router.clone().oneshot(loop_hdr_req).await.unwrap();
-    assert_eq!(loop_hdr_resp.status(), StatusCode::LOOP_DETECTED);
+    assert_eq!(loop_hdr_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        loop_hdr_resp
+            .headers()
+            .get("x-lucent-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("PROVIDER_SELF_LOOP")
+    );
 
-    // Runtime self-loop detection via target_url matching actual bound port -> 508 Loop Detected
+    // Runtime self-loop detection via target_url matching actual bound port -> 400 Bad Request (non-retriable 4xx)
     state
         .providers
         .upsert(UpsertProviderInput {
@@ -1397,7 +1404,14 @@ async fn test_dynamic_port_self_loop_detection() {
         .body(Body::from(r#"{"model":"gpt-4o"}"#))
         .unwrap();
     let loop_url_resp = router.oneshot(loop_url_req).await.unwrap();
-    assert_eq!(loop_url_resp.status(), StatusCode::LOOP_DETECTED);
+    assert_eq!(loop_url_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        loop_url_resp
+            .headers()
+            .get("x-lucent-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("PROVIDER_SELF_LOOP")
+    );
 }
 
 #[tokio::test]
@@ -1774,7 +1788,7 @@ fn test_strict_pid_validation_top_tx_auto_freeze_and_auto_resume() {
             .os_probe
             .set_process_stopped(untracked_pid, true)
             .expect_err("live untracked PID must be rejected");
-        assert!(err.to_lowercase().contains("untracked"));
+        assert!(err.to_string().to_lowercase().contains("untracked"));
     }
 
     // 2. select_auto_freeze_pid picks the highest TX process in the group (NOT pids[0] with 0 B/s)
