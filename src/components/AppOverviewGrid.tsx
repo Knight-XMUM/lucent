@@ -9,7 +9,10 @@ import {
   ConfirmActionDialog,
   type ConfirmActionDetail,
 } from "./ConfirmActionDialog";
-import { describePipelineTargets } from "./PipelineBlockStrip";
+import {
+  describePipelineTargets,
+  pipelineCanBlockWithoutProcessFreeze,
+} from "./PipelineBlockStrip";
 
 interface AppOverviewGridProps {
   listenAddr: string;
@@ -17,6 +20,7 @@ interface AppOverviewGridProps {
   recentTraffic: ApiTrafficRecord[];
   providers: RoutingProvider[];
   busyActionKey: string | null;
+  processFreezeSupported?: boolean;
   onSelectApp: (appGroupId: string) => void;
   onOpenProviders: () => void;
   onControlHop: (action: ChainHopAction) => Promise<void>;
@@ -54,6 +58,7 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
   recentTraffic,
   providers,
   busyActionKey,
+  processFreezeSupported = true,
   onSelectApp,
   onOpenProviders,
   onControlHop,
@@ -143,6 +148,10 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
             const primaryBlock = app.pipelineBlocks[0] ?? null;
             const pipelineBlocked =
               primaryBlock?.blocked || app.anyStopped;
+            const primaryBlockActionSupported = primaryBlock
+              ? processFreezeSupported ||
+                pipelineCanBlockWithoutProcessFreeze(primaryBlock)
+              : processFreezeSupported;
             const blockActionKey = primaryBlock
               ? `blockWholePipeline:${primaryBlock.id}`
               : app.pids[0] !== undefined
@@ -237,7 +246,7 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                 setPendingConfirm({
                   title: `确认冻结 ${app.name} 进程？`,
                   description:
-                    "将向该进程发送 SIGSTOP 暂停执行与网络传输，直到您点击恢复。",
+                    "将暂停该进程的执行与网络传输，直到您点击恢复。",
                   details: [
                     { label: "应用名称", value: app.name },
                     {
@@ -389,9 +398,14 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                       </span>
                       <button
                         type="button"
-                        disabled={isBlockBusy}
+                        disabled={isBlockBusy || !primaryBlockActionSupported}
+                        title={
+                          primaryBlockActionSupported
+                            ? undefined
+                            : "当前系统暂不支持暂停或恢复本地进程"
+                        }
                         onClick={handleQuickFreezeOrBlock}
-                        className="rounded bg-red-600 px-2 py-0.5 text-[10.5px] font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                        className="rounded bg-red-600 px-2 py-0.5 text-[10.5px] font-semibold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         {pipelineBlocked ? "恢复" : "冻结"}
                       </button>
@@ -524,9 +538,14 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                   {app.hasChainedBlock && primaryBlock && (
                     <button
                       type="button"
-                      disabled={isBlockBusy}
+                      disabled={isBlockBusy || !primaryBlockActionSupported}
+                      title={
+                        primaryBlockActionSupported
+                          ? undefined
+                          : "当前系统暂不支持暂停或恢复本地进程；请改用本地路由 403 阻断或 Docker 控制"
+                      }
                       onClick={handleRightBlockChain}
-                      className={`shrink-0 rounded-md px-2 py-1 text-[10.5px] font-semibold transition-colors disabled:opacity-50 ${
+                      className={`shrink-0 rounded-md px-2 py-1 text-[10.5px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                         primaryBlock.blocked
                           ? "border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
                           : "border border-red-200 bg-red-50 text-red-700 hover:bg-red-600 hover:text-white"

@@ -23,6 +23,7 @@ interface AppDetailViewProps {
   busyPid: number | null;
   busyActionKey: string | null;
   probingDocker: boolean;
+  processFreezeSupported?: boolean;
   onBack: () => void;
   onToggleProcessStop: (pid: number, stopped: boolean) => void;
   onControlHop: (action: ChainHopAction) => Promise<void>;
@@ -76,6 +77,7 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
   busyPid,
   busyActionKey,
   probingDocker,
+  processFreezeSupported = true,
   onBack,
   onToggleProcessStop,
   onControlHop,
@@ -325,6 +327,7 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
         <PipelineBlockStrip
           blocks={app.pipelineBlocks}
           busyActionKey={busyActionKey}
+          processFreezeSupported={processFreezeSupported}
           onControlHop={onControlHop}
         />
       )}
@@ -339,6 +342,7 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
         inFlightCount={inFlightCount}
         filter={filter}
         busyPid={busyPid}
+        processFreezeSupported={processFreezeSupported}
         onSelectFilter={setFilter}
         onToggleProcessStop={onToggleProcessStop}
       />

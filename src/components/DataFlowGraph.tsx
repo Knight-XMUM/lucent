@@ -34,6 +34,7 @@ interface DataFlowGraphProps {
   inFlightCount: number;
   filter: FlowFilter | null;
   busyPid: number | null;
+  processFreezeSupported?: boolean;
   onSelectFilter: (next: FlowFilter | null) => void;
   onToggleProcessStop: (pid: number, stopped: boolean) => void;
 }
@@ -75,6 +76,7 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
   inFlightCount,
   filter,
   busyPid,
+  processFreezeSupported = true,
   onSelectFilter,
   onToggleProcessStop,
 }) => {
@@ -448,16 +450,24 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
 
                       <button
                         type="button"
-                        disabled={isBusy}
+                        disabled={isBusy || !processFreezeSupported}
+                        title={
+                          processFreezeSupported
+                            ? proc.stopped
+                              ? "点击恢复该进程运行"
+                              : "点击暂停该进程及网络通信"
+                            : "当前系统暂不支持暂停或恢复本地进程"
+                        }
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (!processFreezeSupported) return;
                           if (proc.stopped) {
                             onToggleProcessStop(proc.pid, false);
                           } else {
                             setPendingStopProc(proc);
                           }
                         }}
-                        className={`shrink-0 rounded border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-50 ${
+                        className={`shrink-0 rounded border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                           proc.stopped
                             ? "border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
                             : "border-[#E2E8F0] bg-[#F8FAFC] text-[#475569] hover:border-slate-300 hover:text-[#0F172A]"
@@ -722,7 +732,7 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
 
       <ConfirmActionDialog
         open={pendingStopProc !== null}
-        title="确认暂停进程 (SIGSTOP)？"
+        title="确认暂停进程？"
         description="暂停后该进程将停止执行与网络通信，直到您点击「恢复」。"
         details={
           pendingStopProc

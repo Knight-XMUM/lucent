@@ -13,6 +13,7 @@ import {
 interface PipelineBlockStripProps {
   blocks: PipelineBlock[];
   busyActionKey: string | null;
+  processFreezeSupported?: boolean;
   onControlHop: (action: ChainHopAction) => Promise<void>;
 }
 
@@ -161,9 +162,21 @@ export function describePipelineTargets(
   return details;
 }
 
+export function pipelineCanBlockWithoutProcessFreeze(
+  block: PipelineBlock
+): boolean {
+  return block.hops.some(
+    (h) =>
+      (h.kind === "dockerContainer" && Boolean(h.containerId)) ||
+      ((h.kind === "localRouter" || h.kind === "remoteEndpoint") &&
+        deriveRouterTargetId(h) !== null)
+  );
+}
+
 export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
   blocks,
   busyActionKey,
+  processFreezeSupported = true,
   onControlHop,
 }) => {
   const [copiedHopId, setCopiedHopId] = useState<string | null>(null);
@@ -218,6 +231,9 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
       <div className="flex flex-col gap-3">
         {blocks.map((block) => {
           const blockBusy = busyActionKey === `blockWholePipeline:${block.id}`;
+          const blockActionSupported =
+            processFreezeSupported ||
+            pipelineCanBlockWithoutProcessFreeze(block);
           return (
             <div
               key={block.id}
@@ -248,8 +264,14 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
 
                 <button
                   type="button"
-                  disabled={blockBusy}
+                  disabled={blockBusy || !blockActionSupported}
+                  title={
+                    blockActionSupported
+                      ? undefined
+                      : "当前系统暂不支持暂停或恢复本地进程；请改用本地路由 403 阻断或 Docker 控制"
+                  }
                   onClick={() => {
+                    if (!blockActionSupported) return;
                     const action: ChainHopAction = {
                       kind: "blockWholePipeline",
                       targetId: block.id,
@@ -271,7 +293,7 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                       });
                     }
                   }}
-                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                     block.blocked
                       ? "border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
                       : "bg-red-600 text-white hover:bg-red-700"
@@ -368,8 +390,19 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                             hop.pid !== null && (
                               <button
                                 type="button"
-                                disabled={busyActionKey === stopKey}
+                                disabled={
+                                  busyActionKey === stopKey ||
+                                  !processFreezeSupported
+                                }
+                                title={
+                                  processFreezeSupported
+                                    ? hop.blockedOrPaused
+                                      ? "点击恢复该进程运行"
+                                      : "点击暂停该进程及网络通信"
+                                    : "当前系统暂不支持暂停或恢复本地进程"
+                                }
                                 onClick={() => {
+                                  if (!processFreezeSupported) return;
                                   const action: ChainHopAction = {
                                     kind: "processStop",
                                     targetId: String(hop.pid),
@@ -380,9 +413,9 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                     void onControlHop(action);
                                   } else {
                                     setPendingConfirm({
-                                      title: "确认挂起进程 (SIGSTOP)？",
+                                      title: "确认暂停进程？",
                                       description:
-                                        "挂起后该进程将立即暂停执行及所有网络收发，直到您点击 CONT 恢复。",
+                                        "暂停后该进程将立即停止执行及所有网络收发，直到您点击恢复。",
                                       details: [
                                         {
                                           label: "进程名称",
@@ -394,20 +427,20 @@ export const PipelineBlockStrip: React.FC<PipelineBlockStripProps> = ({
                                           mono: true,
                                         },
                                       ],
-                                      note: "该操作可随时一键恢复；退出 Lucent 时也会自动向进程发送 SIGCONT 恢复运行。",
-                                      confirmLabel: "确认 STOP",
+                                      note: "该操作可随时一键恢复；退出 Lucent 时也会自动恢复进程运行。",
+                                      confirmLabel: "确认暂停",
                                       tone: "danger",
                                       action,
                                     });
                                   }
                                 }}
-                                className={`rounded border px-2 py-0.5 text-[10.5px] font-semibold transition-colors disabled:opacity-50 ${
+                                className={`rounded border px-2 py-0.5 text-[10.5px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                                   hop.blockedOrPaused
                                     ? "border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
                                     : "border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:border-red-300 hover:bg-red-50 hover:text-red-700"
                                 }`}
                               >
-                                {hop.blockedOrPaused ? "CONT" : "STOP"}
+                                {hop.blockedOrPaused ? "恢复" : "暂停"}
                               </button>
                             )}
 

@@ -4,6 +4,7 @@ import type {
   RoutingProvider,
   UpsertProviderInput,
 } from "../types/monitor";
+import { normalizeError, type NormalizedError } from "../utils/errors";
 import { ConfirmActionDialog } from "./ConfirmActionDialog";
 
 interface ProvidersViewProps {
@@ -13,6 +14,7 @@ interface ProvidersViewProps {
   onUpsertProvider: (input: UpsertProviderInput) => Promise<void>;
   onDeleteProvider: (slug: string) => Promise<void>;
   onSetDefaultProvider: (slug: string) => Promise<void>;
+  onReportError?: (err: unknown, fallback: string) => void;
 }
 
 const PROTOCOL_BADGE: Record<
@@ -32,12 +34,13 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
   onUpsertProvider,
   onDeleteProvider,
   onSetDefaultProvider,
+  onReportError,
 }) => {
   const [showAddForm, setShowAddForm] = useState(false);
   const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<NormalizedError | null>(null);
   const [pendingDelete, setPendingDelete] = useState<RoutingProvider | null>(
     null
   );
@@ -69,7 +72,17 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
     const cleanUrl = upstreamUrl.trim();
 
     if (!cleanSlug || !cleanName || !cleanUrl) {
-      setFormError("请填写完整的 Slug、名称与 Upstream URL");
+      setFormError(
+        normalizeError(
+          {
+            code: "PROVIDER_INVALID_INPUT",
+            message: "请填写完整的路径标识（Slug）、名称与 Upstream URL。",
+            action: "补全表单必填项后再点击保存。",
+            detail: "",
+          },
+          "请填写完整的 Slug、名称与 Upstream URL"
+        )
+      );
       return;
     }
 
@@ -92,7 +105,7 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
       setBlockOnSecret(false);
       setShowAddForm(false);
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : "保存 Provider 失败");
+      setFormError(normalizeError(err, "保存 Provider 失败"));
     } finally {
       setSubmitting(false);
     }
@@ -109,6 +122,8 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
         isDefault: provider.isDefault,
         blockOnSecret: !provider.blockOnSecret,
       });
+    } catch (err) {
+      onReportError?.(err, "更新敏感内容拦截开关失败");
     } finally {
       setBusySlug(null);
     }
@@ -254,9 +269,6 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
-              {formError && (
-                <span className="text-[11.5px] text-red-600">{formError}</span>
-              )}
               <button
                 type="submit"
                 disabled={submitting}
@@ -266,6 +278,25 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
               </button>
             </div>
           </div>
+
+          {formError && (
+            <div
+              role="alert"
+              className="mt-2.5 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[11.5px] text-red-800"
+            >
+              <div className="flex items-center gap-2">
+                <span className="font-mono-tabular rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-bold text-red-800">
+                  {formError.code}
+                </span>
+                <span className="font-semibold">{formError.message}</span>
+              </div>
+              {formError.action && (
+                <p className="mt-1 text-[11px] text-red-700/90">
+                  {formError.action}
+                </p>
+              )}
+            </div>
+          )}
         </form>
       )}
 

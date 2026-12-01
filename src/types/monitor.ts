@@ -159,6 +159,19 @@ export interface ApiTrafficRecord {
   flags: string[];
 }
 
+export interface AppErrorPayload {
+  code: string;
+  message: string;
+  action: string;
+  detail: string;
+}
+
+export interface PlatformCapabilities {
+  processFreezeSupported: boolean;
+  perPidNetRatesSupported: boolean;
+  platform: string;
+}
+
 export interface MonitorSnapshot {
   listenAddr: string;
   updatedAtMs: number;
@@ -171,6 +184,7 @@ export interface MonitorSnapshot {
   burstThresholdMb: number;
   autoFreezeOnBurst: boolean;
   autoResumeSecs: number;
+  capabilities?: PlatformCapabilities;
   appGroups: AppGroupNode[];
   interfaceStats: NetworkInterfaceStat[];
   processes: ProcessNode[];

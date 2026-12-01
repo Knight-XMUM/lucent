@@ -2,10 +2,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AppErrorPayload,
   ChainHopAction,
   MonitorSnapshot,
   UpsertProviderInput,
 } from "../types/monitor";
+import { MonitorApiError, parseAppErrorPayload } from "../utils/errors";
 
 export type StreamStatus = "connecting" | "live" | "reconnecting";
 
@@ -69,12 +71,48 @@ function buildAdminHeaders(extra?: HeadersInit): Headers {
   return headers;
 }
 
-function formatHttpAdminError(status: number, bodyText?: string): string {
-  if (status === 401 || status === 403 || status === 404) {
-    const suffix = bodyText?.trim() ? ` (${bodyText.trim()})` : "";
-    return `Monitor HTTP API unavailable (${status}): desktop mode disables HTTP /_monitor/* by default (Tauri uses native IPC). Browser dev mode requires starting Lucent with LUCENT_ENABLE_HTTP_ADMIN=1 and a valid Bearer token (VITE_LUCENT_ADMIN_TOKEN or sessionStorage "lucent_admin_token").${suffix}`;
+function buildHttpApiError(status: number, bodyText?: string): MonitorApiError {
+  const parsed = bodyText ? parseAppErrorPayload(bodyText) : null;
+  if (parsed) {
+    return new MonitorApiError(parsed.message, status, parsed);
   }
-  return `Monitor API error (${status}): ${bodyText?.trim() || "Request failed"}`;
+
+  const trimmed = bodyText?.trim() ?? "";
+  let payload: AppErrorPayload;
+  if (status === 401) {
+    payload = {
+      code: "ADMIN_UNAUTHORIZED",
+      message: "管理接口鉴权失败：缺少有效的访问令牌。",
+      action:
+        "桌面端请直接使用本地应用；浏览器开发模式请在启动终端复制随机令牌，或设置不少于 32 字符的 LUCENT_ADMIN_TOKEN（并通过 VITE_LUCENT_ADMIN_TOKEN 或 sessionStorage lucent_admin_token 传入）。",
+      detail: trimmed || "HTTP 401 Unauthorized",
+    };
+  } else if (status === 403) {
+    payload = {
+      code: "ADMIN_ORIGIN_FORBIDDEN",
+      message: "管理请求被拒绝：请求来源或主机名不在本机允许列表中。",
+      action:
+        "请直接使用 Lucent 桌面客户端，或通过本机回环地址（127.0.0.1 / localhost）访问。",
+      detail: trimmed || "HTTP 403 Forbidden",
+    };
+  } else if (status === 404) {
+    payload = {
+      code: "ADMIN_HTTP_DISABLED",
+      message: "本地 HTTP 管理接口未开启。",
+      action:
+        "桌面端默认关闭 HTTP /_monitor/*（改用本地通道）；如需浏览器开发模式，请设置 LUCENT_ENABLE_HTTP_ADMIN=1 后启动。",
+      detail: trimmed || "HTTP 404 Not Found",
+    };
+  } else {
+    payload = {
+      code: "HTTP_ERROR",
+      message: trimmed || `本地接口请求失败（状态码 ${status}）。`,
+      action: "请确认 Lucent 后台服务正常运行后重试。",
+      detail: trimmed || `HTTP ${status}`,
+    };
+  }
+
+  return new MonitorApiError(payload.message, status, payload);
 }
 
 function isMonitorSnapshotPayload(
@@ -94,6 +132,7 @@ async function resolveMonitorHttpBase(): Promise<string> {
   }
 
   let rejectedStatus: number | null = null;
+  let rejectedBody = "";
 
   for (const port of PROBE_PORTS) {
     const candidate = `http://127.0.0.1:${port}`;
@@ -103,10 +142,13 @@ async function resolveMonitorHttpBase(): Promise<string> {
         headers: buildAdminHeaders({ Accept: "application/json" }),
       });
       if (!res.ok) {
+        const text = await res.text().catch(() => "");
         if (res.status === 401 || res.status === 403) {
           rejectedStatus = res.status;
+          rejectedBody = text;
         } else if (res.status === 404 && rejectedStatus === null) {
           rejectedStatus = 404;
+          rejectedBody = text;
         }
         continue;
       }
@@ -121,11 +163,18 @@ async function resolveMonitorHttpBase(): Promise<string> {
   }
 
   if (rejectedStatus !== null) {
-    throw new Error(formatHttpAdminError(rejectedStatus));
+    throw buildHttpApiError(rejectedStatus, rejectedBody);
   }
 
-  throw new Error(
-    "Local Lucent router not reachable on 127.0.0.1:3425..3435"
+  throw new MonitorApiError(
+    "无法连接到本机 Lucent 本地服务（127.0.0.1:3425..3435）。",
+    0,
+    {
+      code: "ROUTER_UNREACHABLE",
+      message: "无法连接到本机 Lucent 本地服务。",
+      action: "请确认 Lucent 应用已启动，并检查本机 3425–3435 端口是否可用。",
+      detail: "Local Lucent router not reachable on 127.0.0.1:3425..3435",
+    }
   );
 }
 
@@ -156,9 +205,7 @@ async function fetchJson<T>(path: string, options?: RequestInit): Promise<T> {
       resolvedHttpBase = null;
     }
     const bodyText = await response.text().catch(() => "");
-    throw new Error(
-      formatHttpAdminError(response.status, bodyText || response.statusText)
-    );
+    throw buildHttpApiError(response.status, bodyText || response.statusText);
   }
 
   return (await response.json()) as T;
@@ -174,7 +221,7 @@ export async function getMonitorSnapshot(): Promise<MonitorSnapshot> {
 export function subscribeMonitorSnapshots(
   onSnapshot: (snapshot: MonitorSnapshot) => void,
   onStatus?: (status: StreamStatus) => void,
-  onError?: (message: string) => void
+  onError?: (err: unknown) => void
 ): () => void {
   let disposed = false;
 
@@ -242,8 +289,11 @@ export function subscribeMonitorSnapshots(
       base = await resolveMonitorHttpBase();
     } catch (err) {
       if (!disposed) {
-        if (err instanceof Error && err.message.includes("LUCENT_ENABLE_HTTP_ADMIN=1")) {
-          onError?.(err.message);
+        if (
+          err instanceof MonitorApiError &&
+          (err.status === 401 || err.status === 403 || err.status === 404)
+        ) {
+          onError?.(err);
         }
         onStatus?.("reconnecting");
         scheduleReconnect(2000);
@@ -272,7 +322,7 @@ export function subscribeMonitorSnapshots(
           response.status === 403 ||
           response.status === 404
         ) {
-          onError?.(formatHttpAdminError(response.status, bodyText));
+          onError?.(buildHttpApiError(response.status, bodyText));
         }
         if (!disposed) {
           onStatus?.("reconnecting");

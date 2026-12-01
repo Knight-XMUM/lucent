@@ -15,12 +15,18 @@ import {
 import { AppDetailView } from "./components/AppDetailView";
 import { AppOverviewGrid } from "./components/AppOverviewGrid";
 import { ConfirmActionDialog } from "./components/ConfirmActionDialog";
+import { ErrorNotificationList } from "./components/ErrorNotificationList";
 import { ProvidersView } from "./components/ProvidersView";
 import type {
   ChainHopAction,
   MonitorSnapshot,
   UpsertProviderInput,
 } from "./types/monitor";
+import {
+  normalizeError,
+  TRANSIENT_CONNECTION_ERROR_CODES,
+  type NormalizedError,
+} from "./utils/errors";
 
 type ActiveScreen =
   | { kind: "overview" }
@@ -29,6 +35,7 @@ type ActiveScreen =
 
 const THRESHOLD_PRESETS_MB = [5, 10, 25, 50];
 const AUTO_RESUME_PRESETS_SECS = [15, 30, 60, 120, 0];
+const MAX_VISIBLE_ERRORS = 5;
 
 const EMPTY_SNAPSHOT: MonitorSnapshot = {
   listenAddr: "127.0.0.1:3425",
@@ -42,6 +49,11 @@ const EMPTY_SNAPSHOT: MonitorSnapshot = {
   burstThresholdMb: 10,
   autoFreezeOnBurst: false,
   autoResumeSecs: 30,
+  capabilities: {
+    processFreezeSupported: true,
+    perPidNetRatesSupported: true,
+    platform: "unknown",
+  },
   appGroups: [],
   interfaceStats: [],
   processes: [],
@@ -73,7 +85,7 @@ export const App: React.FC = () => {
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
   const [paused, setPaused] = useState<boolean>(false);
   const [refreshing, setRefreshing] = useState<boolean>(false);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [errors, setErrors] = useState<NormalizedError[]>([]);
 
   const [screen, setScreen] = useState<ActiveScreen>({ kind: "overview" });
   const [busyPid, setBusyPid] = useState<number | null>(null);
@@ -86,9 +98,46 @@ export const App: React.FC = () => {
   const pausedRef = useRef<boolean>(false);
   const latestBufferedRef = useRef<MonitorSnapshot | null>(null);
 
+  const pushError = useCallback((err: unknown, fallbackMessage?: string) => {
+    const normalized = normalizeError(err, fallbackMessage);
+    setErrors((prev) => {
+      const existingIdx = prev.findIndex(
+        (item) =>
+          item.code === normalized.code &&
+          item.message === normalized.message &&
+          item.detail === normalized.detail
+      );
+      if (existingIdx !== -1) {
+        const updated: NormalizedError = {
+          ...prev[existingIdx],
+          timestampMs: normalized.timestampMs,
+        };
+        const rest = prev.filter((_, idx) => idx !== existingIdx);
+        return [updated, ...rest].slice(0, MAX_VISIBLE_ERRORS);
+      }
+      return [normalized, ...prev].slice(0, MAX_VISIBLE_ERRORS);
+    });
+  }, []);
+
+  const dismissError = useCallback((id: string) => {
+    setErrors((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const dismissAllErrors = useCallback(() => {
+    setErrors([]);
+  }, []);
+
   const applySnapshot = useCallback((next: MonitorSnapshot) => {
     setSnapshot(next);
-    setErrorBanner(null);
+    // Clear only transient connection/auth errors once live snapshots arrive;
+    // keep user-action errors visible until manually dismissed.
+    setErrors((prev) =>
+      prev.some((item) => TRANSIENT_CONNECTION_ERROR_CODES.has(item.code))
+        ? prev.filter(
+            (item) => !TRANSIENT_CONNECTION_ERROR_CODES.has(item.code)
+          )
+        : prev
+    );
     if (typeof document !== "undefined" && next.listenAddr) {
       document.title = `Lucent · ${next.listenAddr}`;
     }
@@ -114,12 +163,12 @@ export const App: React.FC = () => {
       (status) => {
         setStreamStatus(status);
       },
-      (message) => {
-        setErrorBanner(message);
+      (err) => {
+        pushError(err, "实时监控流连接异常");
       }
     );
     return unsubscribe;
-  }, [applySnapshot]);
+  }, [applySnapshot, pushError]);
 
   const selectedApp = useMemo(() => {
     if (screen.kind !== "detail") return null;
@@ -131,6 +180,9 @@ export const App: React.FC = () => {
     [snapshot.interfaceStats]
   );
 
+  const processFreezeSupported =
+    snapshot.capabilities?.processFreezeSupported ?? true;
+
   const handleManualRefresh = async () => {
     setRefreshing(true);
     try {
@@ -138,9 +190,7 @@ export const App: React.FC = () => {
       latestBufferedRef.current = null;
       applySnapshot(next);
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : "刷新实时快照失败"
-      );
+      pushError(err, "刷新实时快照失败");
     } finally {
       setRefreshing(false);
     }
@@ -148,14 +198,11 @@ export const App: React.FC = () => {
 
   const handleToggleProcessStop = async (pid: number, stopped: boolean) => {
     setBusyPid(pid);
-    setErrorBanner(null);
     try {
       const next = await setProcessStopped(pid, stopped);
       applySnapshot(next);
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : `进程 PID ${pid} 状态切换失败`
-      );
+      pushError(err, `进程 PID ${pid} 状态切换失败`);
     } finally {
       setBusyPid(null);
     }
@@ -164,14 +211,11 @@ export const App: React.FC = () => {
   const handleControlHop = async (action: ChainHopAction) => {
     const key = `${action.kind}:${action.targetId}`;
     setBusyActionKey(key);
-    setErrorBanner(null);
     try {
       const next = await controlChainHop(action);
       applySnapshot(next);
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : "链路控制操作执行失败"
-      );
+      pushError(err, "链路控制操作执行失败");
     } finally {
       setBusyActionKey(null);
     }
@@ -182,7 +226,6 @@ export const App: React.FC = () => {
     const nextThreshold =
       THRESHOLD_PRESETS_MB[(idx + 1) % THRESHOLD_PRESETS_MB.length];
     setUpdatingFuse(true);
-    setErrorBanner(null);
     try {
       const next = await setBurstFuseConfig(
         nextThreshold,
@@ -191,9 +234,7 @@ export const App: React.FC = () => {
       );
       applySnapshot(next);
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : "更新突发上传阈值失败"
-      );
+      pushError(err, "更新突发上传阈值失败");
     } finally {
       setUpdatingFuse(false);
     }
@@ -204,7 +245,6 @@ export const App: React.FC = () => {
     const nextSecs =
       AUTO_RESUME_PRESETS_SECS[(idx + 1) % AUTO_RESUME_PRESETS_SECS.length];
     setUpdatingFuse(true);
-    setErrorBanner(null);
     try {
       const next = await setBurstFuseConfig(
         snapshot.burstThresholdMb,
@@ -213,9 +253,7 @@ export const App: React.FC = () => {
       );
       applySnapshot(next);
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : "更新自动恢复时长失败"
-      );
+      pushError(err, "更新自动恢复时长失败");
     } finally {
       setUpdatingFuse(false);
     }
@@ -223,7 +261,6 @@ export const App: React.FC = () => {
 
   const executeSetAutoFreeze = async (enable: boolean) => {
     setUpdatingFuse(true);
-    setErrorBanner(null);
     try {
       const next = await setBurstFuseConfig(
         snapshot.burstThresholdMb,
@@ -232,9 +269,7 @@ export const App: React.FC = () => {
       );
       applySnapshot(next);
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : "切换自动冻结开关失败"
-      );
+      pushError(err, "切换自动冻结开关失败");
     } finally {
       setUpdatingFuse(false);
     }
@@ -252,54 +287,45 @@ export const App: React.FC = () => {
 
   const handleProbeDocker = async (containerIds?: string[]) => {
     setProbingDocker(true);
-    setErrorBanner(null);
     try {
       const next = await probeDockerConnections(containerIds);
       applySnapshot(next);
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : "探测容器连接失败"
-      );
+      pushError(err, "探测容器连接失败");
     } finally {
       setProbingDocker(false);
     }
   };
 
   const handleUpsertProvider = async (input: UpsertProviderInput) => {
-    setErrorBanner(null);
     const next = await upsertProvider(input);
     applySnapshot(next);
   };
 
   const handleDeleteProvider = async (slug: string) => {
-    setErrorBanner(null);
     try {
       const next = await deleteProvider(slug);
       applySnapshot(next);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "删除 Provider 失败");
+      pushError(err, "删除 Provider 失败");
     }
   };
 
   const handleSetDefaultProvider = async (slug: string) => {
-    setErrorBanner(null);
     try {
       const next = await setDefaultProvider(slug);
       applySnapshot(next);
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : "切换默认 Provider 失败"
-      );
+      pushError(err, "切换默认 Provider 失败");
     }
   };
 
   const handleClearTraffic = async () => {
-    setErrorBanner(null);
     try {
       const next = await clearTrafficRecords();
       applySnapshot(next);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "清空流量记录失败");
+      pushError(err, "清空流量记录失败");
     }
   };
 
@@ -425,10 +451,19 @@ export const App: React.FC = () => {
             </button>
             <button
               type="button"
-              disabled={updatingFuse}
+              disabled={
+                updatingFuse ||
+                (!processFreezeSupported && !snapshot.dockerAvailable)
+              }
               onClick={handleToggleAutoFreeze}
-              title="开启后：10s 突发上传超过阈值时自动挂起对应进程或容器一次"
-              className={`border-l border-[#E2E8F0] px-2 py-0.5 font-semibold transition-colors disabled:opacity-50 ${
+              title={
+                processFreezeSupported
+                  ? "开启后：10s 突发上传超过阈值时自动暂停对应进程或容器一次"
+                  : snapshot.dockerAvailable
+                    ? "当前系统暂不支持暂停本地进程，仅对 Docker 容器生效"
+                    : "当前系统暂不支持暂停本地进程，且未检测到运行中的 Docker"
+              }
+              className={`border-l border-[#E2E8F0] px-2 py-0.5 font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                 snapshot.autoFreezeOnBurst
                   ? "bg-red-50 text-red-700 hover:bg-red-100"
                   : "text-[#64748B] hover:bg-white hover:text-[#0F172A]"
@@ -491,18 +526,11 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <main className="mx-auto flex w-full max-w-[1280px] flex-1 flex-col gap-3 p-4">
-        {errorBanner && (
-          <div className="flex items-center justify-between rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-[12px] text-red-700">
-            <span>{errorBanner}</span>
-            <button
-              type="button"
-              onClick={() => setErrorBanner(null)}
-              className="ml-4 font-semibold hover:underline"
-            >
-              关闭
-            </button>
-          </div>
-        )}
+        <ErrorNotificationList
+          errors={errors}
+          onDismiss={dismissError}
+          onDismissAll={dismissAllErrors}
+        />
 
         {screen.kind === "providers" ? (
           <ProvidersView
@@ -512,6 +540,7 @@ export const App: React.FC = () => {
             onUpsertProvider={handleUpsertProvider}
             onDeleteProvider={handleDeleteProvider}
             onSetDefaultProvider={handleSetDefaultProvider}
+            onReportError={pushError}
           />
         ) : screen.kind === "detail" && selectedApp ? (
           <AppDetailView
@@ -526,6 +555,7 @@ export const App: React.FC = () => {
             busyPid={busyPid}
             busyActionKey={busyActionKey}
             probingDocker={probingDocker}
+            processFreezeSupported={processFreezeSupported}
             onBack={() => setScreen({ kind: "overview" })}
             onToggleProcessStop={(pid, stopped) =>
               void handleToggleProcessStop(pid, stopped)
@@ -541,6 +571,7 @@ export const App: React.FC = () => {
             recentTraffic={snapshot.recentTraffic}
             providers={snapshot.providers}
             busyActionKey={busyActionKey}
+            processFreezeSupported={processFreezeSupported}
             onSelectApp={(appGroupId) =>
               setScreen({ kind: "detail", appGroupId })
             }
