@@ -1,6 +1,7 @@
 # Dependencies & Build Artifacts
 node_modules/
 dist/
+.test-dist/
 src-tauri/target/
 src-tauri/gen/schemas/
 

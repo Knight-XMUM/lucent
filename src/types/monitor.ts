@@ -163,6 +163,8 @@ export interface AppErrorPayload {
   code: string;
   message: string;
   action: string;
+  messageEn?: string;
+  actionEn?: string;
   detail: string;
 }
 

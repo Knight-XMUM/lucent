@@ -4,12 +4,18 @@ import type {
   RoutingProvider,
   UpsertProviderInput,
 } from "../types/monitor";
-import { normalizeError, type NormalizedError } from "../utils/errors";
+import {
+  normalizeError,
+  resolveErrorCopy,
+  type NormalizedError,
+} from "../utils/errors";
+import type { Locale } from "../utils/i18n";
 import { ConfirmActionDialog } from "./ConfirmActionDialog";
 
 interface ProvidersViewProps {
   listenAddr: string;
   providers: RoutingProvider[];
+  locale?: Locale;
   onBack: () => void;
   onUpsertProvider: (input: UpsertProviderInput) => Promise<void>;
   onDeleteProvider: (slug: string) => Promise<void>;
@@ -30,6 +36,7 @@ const PROTOCOL_BADGE: Record<
 export const ProvidersView: React.FC<ProvidersViewProps> = ({
   listenAddr,
   providers,
+  locale = "zh",
   onBack,
   onUpsertProvider,
   onDeleteProvider,
@@ -279,24 +286,25 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
             </div>
           </div>
 
-          {formError && (
-            <div
-              role="alert"
-              className="mt-2.5 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[11.5px] text-red-800"
-            >
-              <div className="flex items-center gap-2">
-                <span className="font-mono-tabular rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-bold text-red-800">
-                  {formError.code}
-                </span>
-                <span className="font-semibold">{formError.message}</span>
+          {formError && (() => {
+            const { message, action } = resolveErrorCopy(formError, locale);
+            return (
+              <div
+                role="alert"
+                className="mt-2.5 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[11.5px] text-red-800"
+              >
+                <div className="flex items-center gap-2">
+                  <span className="font-mono-tabular rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-bold text-red-800">
+                    {formError.code}
+                  </span>
+                  <span className="font-semibold">{message}</span>
+                </div>
+                {action && (
+                  <p className="mt-1 text-[11px] text-red-700/90">{action}</p>
+                )}
               </div>
-              {formError.action && (
-                <p className="mt-1 text-[11px] text-red-700/90">
-                  {formError.action}
-                </p>
-              )}
-            </div>
-          )}
+            );
+          })()}
         </form>
       )}
 

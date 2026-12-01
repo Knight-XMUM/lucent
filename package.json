@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "node --test src/utils/errors.test.ts",
+    "test": "tsc -p tsconfig.test.json && node --test tests/errors.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

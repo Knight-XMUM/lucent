@@ -27,6 +27,7 @@ import {
   TRANSIENT_CONNECTION_ERROR_CODES,
   type NormalizedError,
 } from "./utils/errors";
+import { detectInitialLocale, saveLocale, type Locale } from "./utils/i18n";
 
 type ActiveScreen =
   | { kind: "overview" }
@@ -86,6 +87,16 @@ export const App: React.FC = () => {
   const [paused, setPaused] = useState<boolean>(false);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [errors, setErrors] = useState<NormalizedError[]>([]);
+  const [locale, setLocale] = useState<Locale>(() => detectInitialLocale());
+
+  const toggleLocale = () => {
+    setLocale((prev) => {
+      const next: Locale = prev === "zh" ? "en" : "zh";
+      saveLocale(next);
+      return next;
+    });
+  };
+  const isEn = locale === "en";
 
   const [screen, setScreen] = useState<ActiveScreen>({ kind: "overview" });
   const [busyPid, setBusyPid] = useState<number | null>(null);
@@ -444,10 +455,14 @@ export const App: React.FC = () => {
               type="button"
               disabled={updatingFuse}
               onClick={() => void handleCycleBurstThreshold()}
-              title="点击切换 10 秒突发上传预警阈值 (5 / 10 / 25 / 50 MB)"
+              title={
+                isEn
+                  ? "Click to cycle 10s burst upload alert threshold (5 / 10 / 25 / 50 MB)"
+                  : "点击切换 10 秒突发上传预警阈值 (5 / 10 / 25 / 50 MB)"
+              }
               className="font-mono-tabular px-2 py-0.5 font-medium text-[#334155] hover:bg-white hover:text-[#0F172A] disabled:opacity-50"
             >
-              上传预警: {snapshot.burstThresholdMb}MB/10s
+              {isEn ? "Burst Alert:" : "上传预警:"} {snapshot.burstThresholdMb}MB/10s
             </button>
             <button
               type="button"
@@ -458,10 +473,16 @@ export const App: React.FC = () => {
               onClick={handleToggleAutoFreeze}
               title={
                 processFreezeSupported
-                  ? "开启后：10s 突发上传超过阈值时自动暂停对应进程或容器一次"
+                  ? isEn
+                    ? "Automatically pause the offending process or Docker container once on 10s upload spike"
+                    : "开启后：10s 突发上传超过阈值时自动暂停对应进程或容器一次"
                   : snapshot.dockerAvailable
-                    ? "当前系统暂不支持暂停本地进程，仅对 Docker 容器生效"
-                    : "当前系统暂不支持暂停本地进程，且未检测到运行中的 Docker"
+                    ? isEn
+                      ? "Local process pause is unsupported on this OS; applies to Docker containers only"
+                      : "当前系统暂不支持暂停本地进程，仅对 Docker 容器生效"
+                    : isEn
+                      ? "Local process pause is unsupported on this OS and Docker is unavailable"
+                      : "当前系统暂不支持暂停本地进程，且未检测到运行中的 Docker"
               }
               className={`border-l border-[#E2E8F0] px-2 py-0.5 font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                 snapshot.autoFreezeOnBurst
@@ -469,21 +490,37 @@ export const App: React.FC = () => {
                   : "text-[#64748B] hover:bg-white hover:text-[#0F172A]"
               }`}
             >
-              自动冻结 {snapshot.autoFreezeOnBurst ? "ON" : "OFF"}
+              {isEn ? "Auto-Freeze" : "自动冻结"}{" "}
+              {snapshot.autoFreezeOnBurst ? "ON" : "OFF"}
             </button>
             <button
               type="button"
               disabled={updatingFuse}
               onClick={() => void handleCycleAutoResumeSecs()}
-              title="点击切换自动冻结后的自动恢复倒计时 (15 / 30 / 60 / 120 / 0 手动)"
+              title={
+                isEn
+                  ? "Click to cycle auto-resume timer after auto-freeze (15 / 30 / 60 / 120 / 0 manual)"
+                  : "点击切换自动冻结后的自动恢复倒计时 (15 / 30 / 60 / 120 / 0 手动)"
+              }
               className="font-mono-tabular border-l border-[#E2E8F0] px-2 py-0.5 font-medium text-[#475569] hover:bg-white hover:text-[#0F172A] disabled:opacity-50"
             >
-              自动恢复:{" "}
+              {isEn ? "Auto-Resume:" : "自动恢复:"}{" "}
               {snapshot.autoResumeSecs > 0
                 ? `${snapshot.autoResumeSecs}s`
-                : "手动"}
+                : isEn
+                  ? "Manual"
+                  : "手动"}
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={toggleLocale}
+            title={isEn ? "Switch UI language to Chinese" : "切换界面语言为英文"}
+            className="font-mono-tabular rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-1 text-[11px] font-semibold text-[#334155] hover:border-slate-300 hover:bg-white"
+          >
+            {isEn ? "中文" : "EN"}
+          </button>
 
           {snapshot.inFlightCount > 0 && (
             <span className="font-mono-tabular inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
@@ -528,6 +565,7 @@ export const App: React.FC = () => {
       <main className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col gap-3 p-4">
         <ErrorNotificationList
           errors={errors}
+          locale={locale}
           onDismiss={dismissError}
           onDismissAll={dismissAllErrors}
         />
@@ -536,6 +574,7 @@ export const App: React.FC = () => {
           <ProvidersView
             listenAddr={snapshot.listenAddr}
             providers={snapshot.providers}
+            locale={locale}
             onBack={() => setScreen({ kind: "overview" })}
             onUpsertProvider={handleUpsertProvider}
             onDeleteProvider={handleDeleteProvider}

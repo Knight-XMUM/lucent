@@ -1,15 +1,21 @@
 import React, { useState } from "react";
-import { formatErrorForCopy, type NormalizedError } from "../utils/errors";
+import {
+  formatErrorForCopy,
+  resolveErrorCopy,
+  type NormalizedError,
+} from "../utils/errors";
+import type { Locale } from "../utils/i18n";
 
 interface ErrorNotificationListProps {
   errors: NormalizedError[];
+  locale?: Locale;
   onDismiss: (id: string) => void;
   onDismissAll: () => void;
 }
 
 function formatErrorTime(ms: number): string {
   try {
-    return new Date(ms).toLocaleTimeString("zh-CN", {
+    return new Date(ms).toLocaleTimeString("en-GB", {
       hour12: false,
       hour: "2-digit",
       minute: "2-digit",
@@ -22,6 +28,7 @@ function formatErrorTime(ms: number): string {
 
 export const ErrorNotificationList: React.FC<ErrorNotificationListProps> = ({
   errors,
+  locale = "zh",
   onDismiss,
   onDismissAll,
 }) => {
@@ -30,12 +37,14 @@ export const ErrorNotificationList: React.FC<ErrorNotificationListProps> = ({
 
   if (errors.length === 0) return null;
 
+  const isEn = locale === "en";
+
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
   const handleCopy = async (err: NormalizedError) => {
-    const text = formatErrorForCopy(err);
+    const text = formatErrorForCopy(err, locale);
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(err.id);
@@ -50,20 +59,22 @@ export const ErrorNotificationList: React.FC<ErrorNotificationListProps> = ({
   return (
     <div
       role="region"
-      aria-label="错误提示列表"
+      aria-label={isEn ? "Error notifications" : "错误提示列表"}
       className="flex flex-col gap-2"
     >
       {errors.length > 1 && (
         <div className="flex items-center justify-between px-1 text-[11.5px] text-red-700">
           <span className="font-semibold">
-            当前有 {errors.length} 条未读错误提示
+            {isEn
+              ? `${errors.length} unread error notifications`
+              : `当前有 ${errors.length} 条未读错误提示`}
           </span>
           <button
             type="button"
             onClick={onDismissAll}
             className="rounded px-2 py-0.5 font-semibold text-red-700 hover:bg-red-100"
           >
-            全部关闭
+            {isEn ? "Dismiss all" : "全部关闭"}
           </button>
         </div>
       )}
@@ -71,6 +82,7 @@ export const ErrorNotificationList: React.FC<ErrorNotificationListProps> = ({
       {errors.map((err) => {
         const expanded = Boolean(expandedIds[err.id]);
         const hasDetail = err.detail.trim().length > 0;
+        const { message, action } = resolveErrorCopy(err, locale);
 
         return (
           <div
@@ -89,11 +101,11 @@ export const ErrorNotificationList: React.FC<ErrorNotificationListProps> = ({
                   </span>
                 </div>
 
-                <p className="mt-1 font-semibold text-red-900">{err.message}</p>
+                <p className="mt-1 font-semibold text-red-900">{message}</p>
 
-                {err.action && (
+                {action && (
                   <p className="mt-0.5 text-[11.5px] text-red-800/90">
-                    {err.action}
+                    {action}
                   </p>
                 )}
               </div>
@@ -105,7 +117,13 @@ export const ErrorNotificationList: React.FC<ErrorNotificationListProps> = ({
                     onClick={() => toggleExpand(err.id)}
                     className="rounded border border-red-200 bg-white/80 px-2 py-0.5 text-[11px] font-medium text-red-800 hover:bg-white"
                   >
-                    {expanded ? "收起详情" : "查看技术详情"}
+                    {expanded
+                      ? isEn
+                        ? "Hide details"
+                        : "收起详情"
+                      : isEn
+                        ? "Technical details"
+                        : "查看技术详情"}
                   </button>
                 )}
 
@@ -114,16 +132,22 @@ export const ErrorNotificationList: React.FC<ErrorNotificationListProps> = ({
                   onClick={() => void handleCopy(err)}
                   className="rounded border border-red-200 bg-white/80 px-2 py-0.5 text-[11px] font-medium text-red-800 hover:bg-white"
                 >
-                  {copiedId === err.id ? "已复制" : "复制详情"}
+                  {copiedId === err.id
+                    ? isEn
+                      ? "Copied"
+                      : "已复制"
+                    : isEn
+                      ? "Copy details"
+                      : "复制详情"}
                 </button>
 
                 <button
                   type="button"
                   onClick={() => onDismiss(err.id)}
-                  aria-label="关闭此错误提示"
+                  aria-label={isEn ? "Dismiss error" : "关闭此错误提示"}
                   className="rounded px-1.5 py-0.5 text-[11.5px] font-semibold text-red-700 hover:bg-red-100"
                 >
-                  关闭
+                  {isEn ? "Dismiss" : "关闭"}
                 </button>
               </div>
             </div>
