@@ -81,6 +81,8 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
   onToggleProcessStop,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const procListRef = useRef<HTMLDivElement | null>(null);
+  const endpointListRef = useRef<HTMLDivElement | null>(null);
   const procRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const endpointRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const routerRef = useRef<HTMLDivElement | null>(null);
@@ -88,6 +90,7 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
 
   const [curves, setCurves] = useState<CurveSpec[]>([]);
   const [svgSize, setSvgSize] = useState({ width: 0, height: 0 });
+  const [expanded, setExpanded] = useState(false);
   const [pendingStopProc, setPendingStopProc] = useState<ProcessNode | null>(
     null
   );
@@ -174,9 +177,20 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
     if (!container) return;
 
     const cRect = container.getBoundingClientRect();
+    const procListRect = procListRef.current?.getBoundingClientRect() ?? null;
+    const epListRect = endpointListRef.current?.getBoundingClientRect() ?? null;
     setSvgSize({ width: cRect.width, height: cRect.height });
 
     const nextCurves: CurveSpec[] = [];
+
+    const isMidpointVisible = (
+      elRect: DOMRect,
+      clipRect: DOMRect | null
+    ): boolean => {
+      if (!clipRect || expanded) return true;
+      const midY = elRect.top + elRect.height / 2;
+      return midY >= clipRect.top - 4 && midY <= clipRect.bottom + 4;
+    };
 
     const makeCurve = (
       fromEl: HTMLElement | null | undefined,
@@ -184,18 +198,23 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
       id: string,
       via: TransportVia,
       active: boolean,
-      highlighted: boolean
+      highlighted: boolean,
+      fromClip: DOMRect | null = null,
+      toClip: DOMRect | null = null
     ) => {
       if (!fromEl || !toEl) return;
       const a = fromEl.getBoundingClientRect();
       const b = toEl.getBoundingClientRect();
       if (b.left <= a.right - 8) return;
+      if (!isMidpointVisible(a, fromClip) || !isMidpointVisible(b, toClip)) {
+        return;
+      }
 
       const x1 = a.right - cRect.left;
       const y1 = a.top + a.height / 2 - cRect.top;
       const x2 = b.left - cRect.left;
       const y2 = b.top + b.height / 2 - cRect.top;
-      const dx = Math.max(24, (x2 - x1) * 0.52);
+      const dx = Math.max(28, (x2 - x1) * 0.5);
 
       nextCurves.push({
         id,
@@ -221,7 +240,9 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
           `p-${proc.pid}-router`,
           "router",
           procLive || inFlightCount > 0,
-          hl
+          hl,
+          procListRect,
+          null
         );
       }
       if (proc.directConnCount > 0) {
@@ -235,7 +256,9 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
           `p-${proc.pid}-direct`,
           "direct",
           procLive,
-          hl
+          hl,
+          procListRect,
+          null
         );
       }
     }
@@ -251,7 +274,16 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
         (ep.providerSlug !== null &&
           inFlightProviderSlugs.has(ep.providerSlug)) ||
         activeTargetIdsFromProcesses.has(ep.id);
-      makeCurve(fromEl, epEl, `${ep.via}-ep-${ep.id}`, ep.via, epActive, hl);
+      makeCurve(
+        fromEl,
+        epEl,
+        `${ep.via}-ep-${ep.id}`,
+        ep.via,
+        epActive,
+        hl,
+        null,
+        epListRect
+      );
     }
 
     setCurves(nextCurves);
@@ -263,6 +295,7 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
     inFlightCount,
     inFlightProviderSlugs,
     activeTargetIdsFromProcesses,
+    expanded,
   ]);
 
   useLayoutEffect(() => {
@@ -300,10 +333,12 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
     onSelectFilter(candidate);
   };
 
+  const canExpandCanvas = processes.length > 4 || endpoints.length > 4;
+
   return (
     <section className="rounded-xl border border-[#E2E8F0] bg-white p-4 shadow-[0_1px_3px_rgba(15,23,42,0.03)]">
-      <div className="mb-3 flex items-center justify-between">
-        <div className="flex items-center gap-2">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-[12px] font-semibold tracking-wide text-[#334155] uppercase">
             Task Data Flow
           </h2>
@@ -311,20 +346,31 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
             点击任务、通道或远端目标可过滤下方明细
           </span>
         </div>
-        {filter && (
-          <button
-            type="button"
-            onClick={() => onSelectFilter(null)}
-            className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 text-[11px] font-medium text-[#475569] hover:border-slate-300 hover:text-[#0F172A]"
-          >
-            清除过滤: {filter.label} ×
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          {canExpandCanvas && (
+            <button
+              type="button"
+              onClick={() => setExpanded((prev) => !prev)}
+              className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-0.5 text-[11px] font-medium text-[#334155] hover:border-slate-300 hover:bg-white hover:text-[#0F172A]"
+            >
+              {expanded ? "收起画布" : "展开全部画布"}
+            </button>
+          )}
+          {filter && (
+            <button
+              type="button"
+              onClick={() => onSelectFilter(null)}
+              className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-0.5 text-[11px] font-medium text-[#475569] hover:border-slate-300 hover:text-[#0F172A]"
+            >
+              清除过滤: {filter.label} ×
+            </button>
+          )}
+        </div>
       </div>
 
       <div
         ref={containerRef}
-        className="relative grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(250px,1.05fr)_minmax(230px,0.95fr)_minmax(250px,1.1fr)] lg:gap-12"
+        className="relative grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(260px,1.15fr)_minmax(220px,0.78fr)_minmax(290px,1.28fr)] lg:gap-14 xl:gap-16"
       >
         <svg
           width={svgSize.width}
@@ -382,7 +428,13 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
               当前无活跃子进程
             </div>
           ) : (
-            <div className="flex max-h-[280px] flex-col gap-2 overflow-y-auto pr-0.5">
+            <div
+              ref={procListRef}
+              onScroll={recomputeCurves}
+              className={`flex flex-col gap-2 pr-1 ${
+                expanded ? "" : "max-h-[480px] overflow-y-auto"
+              }`}
+            >
               {processes.map((proc) => {
                 const isSelected =
                   filter?.kind === "process" && filter.pid === proc.pid;
@@ -443,7 +495,10 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
                                   : "bg-blue-500"
                           }`}
                         />
-                        <span className="truncate text-[13px] font-semibold text-[#0F172A]">
+                        <span
+                          title={proc.name}
+                          className="truncate text-[13px] font-semibold text-[#0F172A]"
+                        >
                           {proc.name}
                         </span>
                       </div>
@@ -509,7 +564,7 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
         </div>
 
         {/* Column 2: Data Path */}
-        <div className="relative z-10 flex flex-col gap-2">
+        <div className="relative z-10 flex flex-col gap-2 lg:self-center">
           <div className="flex items-center justify-between px-0.5 text-[11px] font-semibold text-[#64748B]">
             <span>DATA PATH</span>
             <span className="font-mono-tabular">2</span>
@@ -630,7 +685,13 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
               当前无活跃远端连接
             </div>
           ) : (
-            <div className="flex max-h-[280px] flex-col gap-2 overflow-y-auto pr-0.5">
+            <div
+              ref={endpointListRef}
+              onScroll={recomputeCurves}
+              className={`flex flex-col gap-2 pr-1 ${
+                expanded ? "" : "max-h-[480px] overflow-y-auto"
+              }`}
+            >
               {endpoints.map((ep) => {
                 const isSelected =
                   filter?.kind === "endpoint" && filter.targetId === ep.id;
@@ -679,7 +740,10 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
                     } ${isDimmed ? "opacity-45" : ""}`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-[13px] font-semibold text-[#0F172A]">
+                      <span
+                        title={ep.resolvedHost ?? ep.label}
+                        className="truncate text-[13px] font-semibold text-[#0F172A]"
+                      >
                         {ep.resolvedHost ?? ep.label}
                       </span>
                       <div className="flex shrink-0 items-center gap-1">
@@ -706,7 +770,14 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
                       </div>
                     </div>
 
-                    <div className="font-mono-tabular mt-0.5 truncate text-[11px] text-[#64748B]">
+                    <div
+                      title={
+                        ep.resolvedHost
+                          ? `${ep.label} · ${ep.subtitle}`
+                          : ep.subtitle
+                      }
+                      className="font-mono-tabular mt-0.5 truncate text-[11px] text-[#64748B]"
+                    >
                       {ep.resolvedHost ? `${ep.label} · ${ep.subtitle}` : ep.subtitle}
                     </div>
 

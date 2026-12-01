@@ -525,7 +525,7 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto flex w-full max-w-[1280px] flex-1 flex-col gap-3 p-4">
+      <main className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col gap-3 p-4">
         <ErrorNotificationList
           errors={errors}
           onDismiss={dismissError}
