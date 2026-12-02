@@ -1,5 +1,6 @@
 pub mod ai_destinations;
 pub mod app_signatures;
+pub mod audit;
 pub mod cmd_timeout;
 pub mod controls;
 pub mod docker_probe;
