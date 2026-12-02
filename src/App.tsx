@@ -3,8 +3,11 @@ import {
   clearTrafficRecords,
   controlChainHop,
   deleteProvider,
+  dismissAuditFinding,
+  getLatestAuditReport,
   getMonitorSnapshot,
   probeDockerConnections,
+  runInitialAudit,
   setBurstFuseConfig,
   setDefaultProvider,
   setProcessStopped,
@@ -14,9 +17,13 @@ import {
 } from "./api/client";
 import { AppDetailView } from "./components/AppDetailView";
 import { AppOverviewGrid } from "./components/AppOverviewGrid";
+import { AuditBanner } from "./components/AuditBanner";
+import { AuditDrawer } from "./components/AuditDrawer";
 import { ConfirmActionDialog } from "./components/ConfirmActionDialog";
 import { ErrorNotificationList } from "./components/ErrorNotificationList";
 import { ProvidersView } from "./components/ProvidersView";
+import { SelfMetricsBadge } from "./components/SelfMetricsBadge";
+import type { AuditReport } from "./types/audit";
 import type {
   ChainHopAction,
   MonitorSnapshot,
@@ -105,6 +112,12 @@ export const App: React.FC = () => {
   const [probingDocker, setProbingDocker] = useState<boolean>(false);
   const [confirmEnableAutoFreeze, setConfirmEnableAutoFreeze] =
     useState<boolean>(false);
+  const [auditReport, setAuditReport] = useState<AuditReport | null>(null);
+  const [auditScanning, setAuditScanning] = useState<boolean>(false);
+  const [auditDrawerOpen, setAuditDrawerOpen] = useState<boolean>(false);
+  const [dismissingFindingId, setDismissingFindingId] = useState<string | null>(
+    null
+  );
 
   const pausedRef = useRef<boolean>(false);
   const latestBufferedRef = useRef<MonitorSnapshot | null>(null);
@@ -180,6 +193,41 @@ export const App: React.FC = () => {
     );
     return unsubscribe;
   }, [applySnapshot, pushError]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const latest = await getLatestAuditReport();
+        if (cancelled) return;
+        if (latest) {
+          setAuditReport(latest);
+          return;
+        }
+        setAuditScanning(true);
+        try {
+          const fresh = await runInitialAudit(30);
+          if (!cancelled) {
+            setAuditReport(fresh);
+          }
+        } finally {
+          if (!cancelled) {
+            setAuditScanning(false);
+          }
+        }
+      } catch {
+        // Gracefully ignore when audit command/endpoint isn't registered yet in standalone dev
+        if (!cancelled) {
+          setAuditScanning(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const selectedApp = useMemo(() => {
     if (screen.kind !== "detail") return null;
@@ -339,6 +387,43 @@ export const App: React.FC = () => {
       pushError(err, "清空流量记录失败");
     }
   };
+
+  const handleRescanAudit = async () => {
+    setAuditScanning(true);
+    try {
+      const fresh = await runInitialAudit(30);
+      setAuditReport(fresh);
+    } catch (err) {
+      pushError(
+        err,
+        isEn ? "Failed to run local security audit" : "执行本机安全审计失败"
+      );
+    } finally {
+      setAuditScanning(false);
+    }
+  };
+
+  const handleDismissAuditFinding = async (findingId: string) => {
+    setDismissingFindingId(findingId);
+    try {
+      const updated = await dismissAuditFinding(findingId);
+      if (updated) {
+        setAuditReport(updated);
+      }
+    } catch (err) {
+      pushError(
+        err,
+        isEn ? "Failed to dismiss audit finding" : "忽略审计发现项失败"
+      );
+    } finally {
+      setDismissingFindingId(null);
+    }
+  };
+
+  const activeAuditCount = useMemo(
+    () => auditReport?.findings.filter((f) => !f.dismissed).length ?? 0,
+    [auditReport]
+  );
 
   const isLive = streamStatus === "live" && !paused;
 
@@ -605,22 +690,73 @@ export const App: React.FC = () => {
             onClearTraffic={handleClearTraffic}
           />
         ) : (
-          <AppOverviewGrid
-            listenAddr={snapshot.listenAddr}
-            appGroups={snapshot.appGroups}
-            recentTraffic={snapshot.recentTraffic}
-            providers={snapshot.providers}
-            busyActionKey={busyActionKey}
-            processFreezeSupported={processFreezeSupported}
-            locale={locale}
-            onSelectApp={(appGroupId) =>
-              setScreen({ kind: "detail", appGroupId })
-            }
-            onOpenProviders={() => setScreen({ kind: "providers" })}
-            onControlHop={handleControlHop}
-          />
+          <>
+            {(auditReport !== null || auditScanning) && (
+              <AuditBanner
+                report={auditReport}
+                scanning={auditScanning}
+                locale={locale}
+                onOpenDrawer={() => setAuditDrawerOpen(true)}
+                onRescan={() => void handleRescanAudit()}
+              />
+            )}
+            <AppOverviewGrid
+              listenAddr={snapshot.listenAddr}
+              appGroups={snapshot.appGroups}
+              recentTraffic={snapshot.recentTraffic}
+              providers={snapshot.providers}
+              busyActionKey={busyActionKey}
+              processFreezeSupported={processFreezeSupported}
+              locale={locale}
+              onSelectApp={(appGroupId) =>
+                setScreen({ kind: "detail", appGroupId })
+              }
+              onOpenProviders={() => setScreen({ kind: "providers" })}
+              onControlHop={handleControlHop}
+            />
+          </>
         )}
       </main>
+
+      {/* Compact Bottom Status Bar */}
+      <footer className="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-2 border-t border-[#E2E8F0] bg-white/95 px-4 py-1.5 text-[11px] text-[#64748B] backdrop-blur-[2px]">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-medium text-[#475569]">
+            {isEn
+              ? "Local-only AI network monitor"
+              : "纯本地 AI 网络监控与熔断"}
+          </span>
+          {auditReport && (
+            <>
+              <span className="text-[#CBD5E1]">·</span>
+              <button
+                type="button"
+                onClick={() => setAuditDrawerOpen(true)}
+                className="font-mono-tabular font-semibold text-[#334155] hover:text-[#0F172A] hover:underline"
+              >
+                {isEn
+                  ? `Audit: ${activeAuditCount} active`
+                  : `安全审计: ${activeAuditCount} 项待处理`}
+              </button>
+            </>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <SelfMetricsBadge metrics={snapshot.selfMetrics} locale={locale} />
+        </div>
+      </footer>
+
+      <AuditDrawer
+        open={auditDrawerOpen}
+        report={auditReport}
+        scanning={auditScanning}
+        dismissingId={dismissingFindingId}
+        locale={locale}
+        onClose={() => setAuditDrawerOpen(false)}
+        onRescan={() => void handleRescanAudit()}
+        onDismissFinding={handleDismissAuditFinding}
+      />
 
       <ConfirmActionDialog
         open={confirmEnableAutoFreeze}

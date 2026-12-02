@@ -174,6 +174,14 @@ export interface PlatformCapabilities {
   platform: string;
 }
 
+export interface SelfMetrics {
+  cpuUsagePct: number;
+  memoryMb: number;
+  pollIntervalMs: number;
+  socketProbeBackend: string;
+  windowVisible: boolean;
+}
+
 export interface MonitorSnapshot {
   listenAddr: string;
   updatedAtMs: number;
@@ -187,6 +195,7 @@ export interface MonitorSnapshot {
   autoFreezeOnBurst: boolean;
   autoResumeSecs: number;
   capabilities?: PlatformCapabilities;
+  selfMetrics?: SelfMetrics;
   appGroups: AppGroupNode[];
   interfaceStats: NetworkInterfaceStat[];
   processes: ProcessNode[];

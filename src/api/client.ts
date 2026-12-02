@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { AuditReport } from "../types/audit";
 import type {
   AppErrorPayload,
   ChainHopAction,
@@ -208,7 +209,16 @@ async function fetchJson<T>(path: string, options?: RequestInit): Promise<T> {
     throw buildHttpApiError(response.status, bodyText || response.statusText);
   }
 
-  return (await response.json()) as T;
+  if (response.status === 204) {
+    return null as T;
+  }
+
+  const text = await response.text();
+  if (!text.trim()) {
+    return null as T;
+  }
+
+  return JSON.parse(text) as T;
 }
 
 export async function getMonitorSnapshot(): Promise<MonitorSnapshot> {
@@ -554,5 +564,47 @@ export async function probeDockerConnections(
   return fetchJson<MonitorSnapshot>("/_monitor/docker/probe", {
     method: "POST",
     body: JSON.stringify(payload),
+  });
+}
+
+export async function runInitialAudit(
+  days?: number,
+  workspacePaths?: string[]
+): Promise<AuditReport> {
+  const payload: { days?: number; workspacePaths?: string[] } = {};
+  if (days !== undefined) {
+    payload.days = days;
+  }
+  if (workspacePaths !== undefined) {
+    payload.workspacePaths = workspacePaths;
+  }
+
+  if (isTauriRuntime()) {
+    return invoke<AuditReport>("run_initial_audit", payload);
+  }
+  return fetchJson<AuditReport>("/_monitor/audit/run", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getLatestAuditReport(): Promise<AuditReport | null> {
+  if (isTauriRuntime()) {
+    return invoke<AuditReport | null>("get_latest_audit_report");
+  }
+  return fetchJson<AuditReport | null>("/_monitor/audit/latest", {
+    method: "GET",
+  });
+}
+
+export async function dismissAuditFinding(
+  findingId: string
+): Promise<AuditReport | null> {
+  if (isTauriRuntime()) {
+    return invoke<AuditReport | null>("dismiss_audit_finding", { findingId });
+  }
+  return fetchJson<AuditReport | null>("/_monitor/audit/dismiss", {
+    method: "POST",
+    body: JSON.stringify({ findingId }),
   });
 }
