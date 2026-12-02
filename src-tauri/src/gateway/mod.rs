@@ -1,3 +1,4 @@
+use crate::monitor::audit::{AuditManager, AuditReport};
 use crate::monitor::controls::{
     ControlJournal, DisconnectedNetworkRecord, PausedContainerRecord,
 };
@@ -10,9 +11,10 @@ use crate::monitor::{
     has_secret_flag, inspect_payload_all, now_ms, ApiTrafficRecord, AppGroupNode,
     AutoFrozenTarget, BurstTracker, ChainHopAction, ChainHopActionKind, ConnectionEdge,
     EndpointNode, HopKind, MonitorSnapshot, NetworkInterfaceStat, PeerRouteInfo,
-    PlatformCapabilities, ProcessNode, ProtocolKind, TrafficStore, TransportVia,
+    PlatformCapabilities, ProcessNode, ProtocolKind, SelfMetrics, TrafficStore, TransportVia,
     UpsertProviderInput, DEFAULT_AUTO_RESUME_SECS, LISTEN_ADDR,
 };
+use crate::tray::NotificationLimiter;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
@@ -30,11 +32,11 @@ use std::convert::Infallible;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -42,6 +44,9 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 pub const GATEWAY_LISTEN_HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 pub const GATEWAY_LISTEN_PORT: u16 = 3425;
 pub const GATEWAY_FALLBACK_MAX_PORT: u16 = 3435;
+
+pub const FOREGROUND_POLL_INTERVAL_MS: u64 = 1000;
+pub const BACKGROUND_POLL_INTERVAL_MS: u64 = 5000;
 
 pub const DEFAULT_MAX_PROXY_BODY_MB: usize = 64;
 const MIN_MAX_PROXY_BODY_MB: usize = 1;
@@ -179,10 +184,28 @@ pub struct DockerProbePayload {
     pub container_ids: Option<Vec<String>>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunAuditPayload {
+    #[serde(default)]
+    pub days: Option<u32>,
+    #[serde(default)]
+    pub workspace_paths: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DismissAuditPayload {
+    pub finding_id: String,
+}
+
 #[derive(Debug, Clone, Default)]
 struct CachedOsData {
     docker_available: bool,
     active_container_count: usize,
+    socket_probe_backend: String,
+    self_cpu_usage_pct: f32,
+    self_memory_mb: f64,
     app_groups: Vec<AppGroupNode>,
     interface_stats: Vec<NetworkInterfaceStat>,
     processes: Vec<ProcessNode>,
@@ -218,6 +241,8 @@ pub struct AppState {
     pub docker_probe: DockerProbe,
     pub net_rates: NetRateCollector,
     pub traffic: TrafficStore,
+    pub audit: AuditManager,
+    pub notification_limiter: Mutex<NotificationLimiter>,
     pub http_client: reqwest::Client,
     journal: Arc<ControlJournal>,
     http_admin_enabled: bool,
@@ -230,6 +255,8 @@ pub struct AppState {
     listen_addr: RwLock<String>,
     cached_os: RwLock<CachedOsData>,
     snapshot_tx: broadcast::Sender<MonitorSnapshot>,
+    window_visible: AtomicBool,
+    window_wake: Notify,
     monitor_shutdown: AtomicBool,
     shutdown_once: AtomicBool,
 }
@@ -247,29 +274,56 @@ impl AppState {
             .as_deref()
             == Some("1");
         let journal = Arc::new(ControlJournal::default_disk());
-        Self::with_config(ProviderRegistry::new(), journal, http_admin_enabled)
+        Self::with_config(
+            ProviderRegistry::new(),
+            journal,
+            AuditManager::new(),
+            http_admin_enabled,
+        )
     }
 
     #[cfg(any(test, debug_assertions))]
     pub fn for_test() -> Self {
         let journal = Arc::new(ControlJournal::in_memory());
-        Self::with_config(ProviderRegistry::in_memory(), journal, true)
+        Self::with_config(
+            ProviderRegistry::in_memory(),
+            journal,
+            AuditManager::in_memory(),
+            true,
+        )
     }
 
     #[cfg(any(test, debug_assertions))]
     pub fn for_test_with_journal(journal: ControlJournal) -> Self {
-        Self::with_config(ProviderRegistry::in_memory(), Arc::new(journal), true)
+        Self::with_config(
+            ProviderRegistry::in_memory(),
+            Arc::new(journal),
+            AuditManager::in_memory(),
+            true,
+        )
     }
 
     #[cfg(any(test, debug_assertions))]
     pub fn for_test_with_http_admin(enable_http_admin: bool) -> Self {
         let journal = Arc::new(ControlJournal::in_memory());
-        Self::with_config(ProviderRegistry::in_memory(), journal, enable_http_admin)
+        Self::with_config(
+            ProviderRegistry::in_memory(),
+            journal,
+            AuditManager::in_memory(),
+            enable_http_admin,
+        )
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn for_test_with_audit(audit: AuditManager) -> Self {
+        let journal = Arc::new(ControlJournal::in_memory());
+        Self::with_config(ProviderRegistry::in_memory(), journal, audit, true)
     }
 
     fn with_config(
         providers: ProviderRegistry,
         journal: Arc<ControlJournal>,
+        audit: AuditManager,
         http_admin_enabled: bool,
     ) -> Self {
         let http_client = reqwest::Client::builder()
@@ -284,6 +338,8 @@ impl AppState {
             docker_probe,
             net_rates: NetRateCollector::new(),
             traffic: TrafficStore::new(),
+            audit,
+            notification_limiter: Mutex::new(NotificationLimiter::default()),
             http_client,
             journal,
             http_admin_enabled,
@@ -296,9 +352,37 @@ impl AppState {
             listen_addr: RwLock::new(LISTEN_ADDR.to_string()),
             cached_os: RwLock::new(CachedOsData::default()),
             snapshot_tx,
+            window_visible: AtomicBool::new(true),
+            window_wake: Notify::new(),
             monitor_shutdown: AtomicBool::new(false),
             shutdown_once: AtomicBool::new(false),
         }
+    }
+
+    pub fn is_window_visible(&self) -> bool {
+        self.window_visible.load(Ordering::Relaxed)
+    }
+
+    /// Update main window visibility state. Switching from hidden (`false`) to visible (`true`)
+    /// immediately wakes the background monitor loop so foreground refresh happens without delay.
+    pub fn set_window_visible(&self, visible: bool) {
+        let prev = self.window_visible.swap(visible, Ordering::SeqCst);
+        if visible && !prev {
+            self.window_wake.notify_one();
+        }
+    }
+
+    /// Adaptive background poll interval: 1000ms when main window is visible, 5000ms when hidden.
+    pub fn current_poll_interval_ms(&self) -> u64 {
+        if self.window_visible.load(Ordering::Relaxed) {
+            FOREGROUND_POLL_INTERVAL_MS
+        } else {
+            BACKGROUND_POLL_INTERVAL_MS
+        }
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.monitor_shutdown.load(Ordering::Relaxed)
     }
 
     pub fn is_http_admin_enabled(&self) -> bool {
@@ -753,6 +837,9 @@ impl AppState {
         let (
             docker_available,
             active_container_count,
+            socket_probe_backend,
+            self_cpu_usage_pct,
+            self_memory_mb,
             mut app_groups,
             interface_stats,
             processes,
@@ -765,6 +852,9 @@ impl AppState {
                 (
                     g.docker_available,
                     g.active_container_count,
+                    g.socket_probe_backend.clone(),
+                    g.self_cpu_usage_pct,
+                    g.self_memory_mb,
                     g.app_groups.clone(),
                     g.interface_stats.clone(),
                     g.processes.clone(),
@@ -843,6 +933,20 @@ impl AppState {
                 .then_with(|| a.label.cmp(&b.label))
         });
 
+        let window_visible = self.is_window_visible();
+        let poll_interval_ms = self.current_poll_interval_ms();
+        let self_metrics = SelfMetrics {
+            cpu_usage_pct: self_cpu_usage_pct,
+            memory_mb: self_memory_mb,
+            poll_interval_ms,
+            socket_probe_backend: if socket_probe_backend.is_empty() {
+                SelfMetrics::default().socket_probe_backend
+            } else {
+                socket_probe_backend
+            },
+            window_visible,
+        };
+
         MonitorSnapshot {
             listen_addr,
             updated_at_ms: now_ms(),
@@ -856,6 +960,7 @@ impl AppState {
             auto_freeze_on_burst,
             auto_resume_secs,
             capabilities: PlatformCapabilities::current(),
+            self_metrics,
             app_groups,
             interface_stats,
             processes,
@@ -1037,6 +1142,9 @@ impl AppState {
         if let Ok(mut guard) = self.cached_os.write() {
             guard.docker_available = collected.docker_available;
             guard.active_container_count = collected.active_container_count;
+            guard.socket_probe_backend = collected.socket_probe_backend;
+            guard.self_cpu_usage_pct = collected.self_cpu_usage_pct;
+            guard.self_memory_mb = collected.self_memory_mb;
             guard.app_groups = collected.app_groups;
             guard.interface_stats = collected.interface_stats;
             guard.processes = collected.processes;
@@ -1047,15 +1155,13 @@ impl AppState {
         self.broadcast_now()
     }
 
-    /// Start the persistent macOS `nettop` rate collector + 1s non-blocking OS probe loop.
+    /// Start the persistent macOS `nettop` rate collector + adaptive non-blocking OS probe loop
+    /// (1000ms foreground / 5000ms background, waking immediately when the main window returns to foreground).
     pub fn start_background_monitor(self: Arc<Self>) {
         self.net_rates.start();
         let state = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                interval.tick().await;
                 if state.monitor_shutdown.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1064,6 +1170,16 @@ impl AppState {
                     s.refresh_os_sync();
                 })
                 .await;
+
+                if state.monitor_shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let sleep_ms = state.current_poll_interval_ms();
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                    _ = state.window_wake.notified() => {}
+                }
             }
         });
     }
@@ -1075,6 +1191,7 @@ impl AppState {
             return;
         }
         self.monitor_shutdown.store(true, Ordering::Relaxed);
+        self.window_wake.notify_one();
         self.restore_all_controls();
         self.net_rates.stop();
     }
@@ -1367,6 +1484,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/_monitor/hop/control", post(monitor_control_chain_hop))
             .route("/_monitor/fuse/config", post(monitor_set_burst_fuse))
             .route("/_monitor/docker/probe", post(monitor_probe_docker))
+            .route("/_monitor/audit/run", post(monitor_audit_run))
+            .route("/_monitor/audit/latest", get(monitor_audit_latest))
+            .route("/_monitor/audit/dismiss", post(monitor_audit_dismiss))
             .layer(DefaultBodyLimit::max(ADMIN_MAX_BODY_BYTES))
             .layer(middleware::from_fn_with_state(
                 state.clone(),
@@ -1586,6 +1706,45 @@ async fn monitor_probe_docker(
             ),
         ),
     }
+}
+
+async fn monitor_audit_run(
+    State(state): State<Arc<AppState>>,
+    payload: Option<Json<RunAuditPayload>>,
+) -> Response {
+    let (days, workspace_paths) = match payload {
+        Some(Json(p)) => (p.days, p.workspace_paths),
+        None => (None, None),
+    };
+    let state_clone = state.clone();
+    let res =
+        tokio::task::spawn_blocking(move || state_clone.audit.run_audit(days, workspace_paths))
+            .await;
+
+    match res {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => admin_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::internal(
+                "执行本机安全审计任务意外中断。",
+                "Local security audit task was interrupted unexpectedly.",
+                err.to_string(),
+            ),
+        ),
+    }
+}
+
+async fn monitor_audit_latest(
+    State(state): State<Arc<AppState>>,
+) -> Json<Option<AuditReport>> {
+    Json(state.audit.latest_report())
+}
+
+async fn monitor_audit_dismiss(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<DismissAuditPayload>,
+) -> Json<Option<AuditReport>> {
+    Json(state.audit.dismiss_finding(&payload.finding_id))
 }
 
 // ---------------- Transparent Pass-Through Proxy Handlers ----------------
@@ -2325,5 +2484,206 @@ mod tests {
             .expect("block whole pipeline should block actual router_target");
         assert!(snap.blocked_targets.contains(&"openrouter".to_string()));
         assert!(!snap.blocked_targets.contains(&"anthropic".to_string()));
+    }
+
+    #[test]
+    fn test_monitor_snapshot_serializes_self_metrics_camel_case_and_adaptive_poll_interval() {
+        let state = AppState::for_test();
+
+        // Visible by default -> 1000ms foreground poll interval
+        assert!(state.is_window_visible());
+        assert_eq!(state.current_poll_interval_ms(), FOREGROUND_POLL_INTERVAL_MS);
+
+        let snap_visible = state.snapshot();
+        let val = serde_json::to_value(&snap_visible).expect("serialize MonitorSnapshot");
+        let self_metrics = val
+            .get("selfMetrics")
+            .and_then(|v| v.as_object())
+            .expect("MonitorSnapshot must serialize selfMetrics object");
+        assert!(self_metrics.contains_key("cpuUsagePct"));
+        assert!(self_metrics.contains_key("memoryMb"));
+        assert_eq!(
+            self_metrics.get("pollIntervalMs").and_then(|v| v.as_u64()),
+            Some(1000)
+        );
+        assert!(self_metrics.contains_key("socketProbeBackend"));
+        assert_eq!(
+            self_metrics.get("windowVisible").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(self_metrics.len(), 5);
+
+        // Hidden -> 5000ms background poll interval
+        state.set_window_visible(false);
+        assert!(!state.is_window_visible());
+        assert_eq!(state.current_poll_interval_ms(), BACKGROUND_POLL_INTERVAL_MS);
+
+        let snap_hidden = state.snapshot();
+        assert_eq!(snap_hidden.self_metrics.poll_interval_ms, 5000);
+        assert!(!snap_hidden.self_metrics.window_visible);
+
+        // Returning to foreground -> 1000ms again
+        state.set_window_visible(true);
+        assert!(state.is_window_visible());
+        assert_eq!(state.current_poll_interval_ms(), FOREGROUND_POLL_INTERVAL_MS);
+    }
+
+    #[tokio::test]
+    async fn test_http_admin_audit_endpoints_run_latest_and_dismiss() {
+        use crate::monitor::audit::mcp_audit::McpAuditTargets;
+        use crate::monitor::audit::session_scan::SessionScanRoots;
+        use axum::body::to_bytes;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lucent-gateway-audit-test-{}",
+            std::process::id()
+        ));
+        let claude_proj = tmp_dir.join("claude_projects").join("demo");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&claude_proj).expect("create temp claude projects dir");
+
+        let synthetic_key = format!("sk-proj-{}Tail99", "SyntheticGatewayAuditTestSecret123456");
+        let line = serde_json::json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": format!("OPENAI_API_KEY={}", synthetic_key)
+            }
+        });
+        std::fs::write(claude_proj.join("session.jsonl"), format!("{}\n", line))
+            .expect("write temp session file");
+
+        let audit_mgr = AuditManager::with_custom_config(
+            None,
+            SessionScanRoots {
+                claude_projects_dir: Some(tmp_dir.join("claude_projects")),
+                codex_sessions_dir: None,
+            },
+            McpAuditTargets::default(),
+        );
+        let state = Arc::new(AppState::for_test_with_audit(audit_mgr));
+        let app = build_router(state.clone());
+        let token = state.monitor_token().to_string();
+
+        // 0. Unauthenticated request must be rejected by monitor_admin_guard
+        let unauth_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::GET)
+                    .uri("/_monitor/audit/latest")
+                    .header("host", LISTEN_ADDR)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 1. GET /_monitor/audit/latest before any scan -> null
+        let latest_before = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::GET)
+                    .uri("/_monitor/audit/latest")
+                    .header("host", LISTEN_ADDR)
+                    .header("authorization", format!("Bearer {}", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(latest_before.status(), StatusCode::OK);
+        let body_before = to_bytes(latest_before.into_body(), 64 * 1024).await.unwrap();
+        let parsed_before: Option<AuditReport> = serde_json::from_slice(&body_before).unwrap();
+        assert!(parsed_before.is_none());
+
+        // 2. POST /_monitor/audit/run -> returns AuditReport with finding (and zero plaintext secret)
+        let run_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/_monitor/audit/run")
+                    .header("host", LISTEN_ADDR)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {}", token))
+                    .body(Body::from(r#"{"days":30}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_bytes = to_bytes(run_resp.into_body(), 256 * 1024).await.unwrap();
+        let run_text = String::from_utf8_lossy(&run_bytes);
+        assert!(
+            !run_text.contains(&synthetic_key),
+            "audit HTTP response must never leak raw secret"
+        );
+        let report: AuditReport = serde_json::from_slice(&run_bytes).unwrap();
+        assert_eq!(report.lookback_days, 30);
+        assert!(report.summary.total_findings >= 1);
+        assert!(report.summary.high_count >= 1);
+        let finding_id = report.findings[0].id.clone();
+
+        // 3. GET /_monitor/audit/latest now returns the latest AuditReport
+        let latest_after = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::GET)
+                    .uri("/_monitor/audit/latest")
+                    .header("host", LISTEN_ADDR)
+                    .header("authorization", format!("Bearer {}", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(latest_after.status(), StatusCode::OK);
+        let latest_bytes = to_bytes(latest_after.into_body(), 256 * 1024)
+            .await
+            .unwrap();
+        let latest_report: Option<AuditReport> = serde_json::from_slice(&latest_bytes).unwrap();
+        assert_eq!(
+            latest_report.as_ref().map(|r| r.summary.total_findings),
+            Some(report.summary.total_findings)
+        );
+
+        // 4. POST /_monitor/audit/dismiss marks the finding dismissed and decrements counts
+        let dismiss_body = serde_json::json!({ "findingId": finding_id }).to_string();
+        let dismiss_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/_monitor/audit/dismiss")
+                    .header("host", LISTEN_ADDR)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {}", token))
+                    .body(Body::from(dismiss_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dismiss_resp.status(), StatusCode::OK);
+        let dismiss_bytes = to_bytes(dismiss_resp.into_body(), 256 * 1024)
+            .await
+            .unwrap();
+        let dismissed_report: Option<AuditReport> =
+            serde_json::from_slice(&dismiss_bytes).unwrap();
+        let dismissed_report = dismissed_report.expect("updated report after dismiss");
+        assert!(
+            dismissed_report
+                .findings
+                .iter()
+                .any(|f| f.id == finding_id && f.dismissed)
+        );
+        assert_eq!(
+            dismissed_report.summary.total_findings,
+            report.summary.total_findings - 1
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

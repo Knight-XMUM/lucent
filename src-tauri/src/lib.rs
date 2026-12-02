@@ -3,12 +3,68 @@ pub mod monitor;
 pub mod tray;
 
 use crate::gateway::{start_gateway_server, AppState};
+use crate::monitor::audit::{AuditFinding, AuditReport, AuditSeverity};
 use crate::monitor::controls::SingleInstanceLock;
 use crate::monitor::errors::AppError;
 use crate::monitor::{ChainHopAction, MonitorSnapshot, UpsertProviderInput};
 use std::sync::Arc;
-use tauri::{Emitter, Manager, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tokio::sync::broadcast;
+
+fn refresh_tray_health(app: &AppHandle, state: &AppState, snap_opt: Option<&MonitorSnapshot>) {
+    let audit_report = state.audit.latest_report();
+    let (has_high_audit, has_medium_audit, high_count, medium_count) = audit_report
+        .as_ref()
+        .map(|r| {
+            (
+                r.summary.high_count > 0,
+                r.summary.medium_count > 0,
+                r.summary.high_count,
+                r.summary.medium_count,
+            )
+        })
+        .unwrap_or((false, false, 0, 0));
+
+    let owned_snap;
+    let snap = match snap_opt {
+        Some(s) => s,
+        None => {
+            owned_snap = state.snapshot();
+            &owned_snap
+        }
+    };
+
+    let burst_count = snap.app_groups.iter().filter(|g| g.burst_alert).count();
+    let blocked_count = snap.blocked_targets.len();
+    let level = tray::compute_tray_health(
+        has_high_audit,
+        has_medium_audit,
+        burst_count > 0,
+        blocked_count > 0,
+    );
+
+    let mut details: Vec<String> = Vec::new();
+    if burst_count > 0 {
+        details.push(format!("{} burst alert(s)", burst_count));
+    }
+    if high_count > 0 {
+        details.push(format!("{} high audit finding(s)", high_count));
+    }
+    if medium_count > 0 {
+        details.push(format!("{} medium audit finding(s)", medium_count));
+    }
+    if blocked_count > 0 {
+        details.push(format!("{} blocked target(s)", blocked_count));
+    }
+
+    let tooltip = if details.is_empty() {
+        level.default_tooltip().to_string()
+    } else {
+        format!("{} ({})", level.default_tooltip(), details.join(", "))
+    };
+
+    tray::update_tray_state(app, level, &tooltip);
+}
 
 #[tauri::command]
 fn get_monitor_snapshot(state: State<'_, Arc<AppState>>) -> MonitorSnapshot {
@@ -96,6 +152,75 @@ async fn probe_docker_connections(
         })?
 }
 
+#[tauri::command]
+async fn run_initial_audit(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    days: Option<u32>,
+    workspace_paths: Option<Vec<String>>,
+) -> Result<AuditReport, AppError> {
+    let app_state = state.inner().clone();
+    let report = tokio::task::spawn_blocking(move || app_state.audit.run_audit(days, workspace_paths))
+        .await
+        .map_err(|err| {
+            AppError::internal(
+                "执行本机安全审计任务意外中断。",
+                "Local security audit task was interrupted unexpectedly.",
+                err.to_string(),
+            )
+        })?;
+
+    refresh_tray_health(&app, state.inner(), None);
+
+    let high_findings: Vec<&AuditFinding> = report
+        .findings
+        .iter()
+        .filter(|f| !f.dismissed && f.severity == AuditSeverity::High)
+        .collect();
+    if !high_findings.is_empty() {
+        let should_notify = state
+            .notification_limiter
+            .lock()
+            .map(|mut limiter| {
+                let mut any_new = false;
+                for finding in &high_findings {
+                    let key = format!("audit:high:{}", finding.id);
+                    if limiter.should_notify_now(&key) {
+                        any_new = true;
+                    }
+                }
+                any_new
+            })
+            .unwrap_or(false);
+        if should_notify {
+            let title = "Lucent Security Audit Alert";
+            let body = format!(
+                "Detected {} high-severity finding(s) in local AI sessions or MCP configs.",
+                high_findings.len()
+            );
+            tray::send_desktop_notification(&app, title, &body);
+        }
+    }
+
+    Ok(report)
+}
+
+#[tauri::command]
+fn get_latest_audit_report(state: State<'_, Arc<AppState>>) -> Option<AuditReport> {
+    state.audit.latest_report()
+}
+
+#[tauri::command]
+fn dismiss_audit_finding(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    finding_id: String,
+) -> Option<AuditReport> {
+    let updated = state.audit.dismiss_finding(&finding_id);
+    refresh_tray_health(&app, state.inner(), None);
+    updated
+}
+
 async fn wait_for_termination_signal() {
     #[cfg(unix)]
     {
@@ -172,6 +297,9 @@ pub fn run() {
                 let _ = win.show();
                 let _ = win.set_focus();
             }
+            if let Some(state) = app.try_state::<Arc<AppState>>() {
+                state.set_window_visible(true);
+            }
         }));
     }
 
@@ -190,23 +318,79 @@ pub fn run() {
             // Recover any stale frozen processes or paused/disconnected Docker containers left by a dead prior instance
             setup_state.recover_stale_controls();
 
+            // Initialize menu bar / system tray icon (non-fatal warning in headless/CI environments)
+            if let Err(err) = tray::setup_tray(app.handle()) {
+                tracing::warn!(
+                    "System tray initialization failed (continuing without tray): {}",
+                    err
+                );
+            } else {
+                refresh_tray_health(app.handle(), &setup_state, None);
+            }
+
+            // Keep Lucent resident in the menu bar when the main window is closed, and track foreground/background state
+            if let Some(main_win) = app.get_webview_window("main") {
+                let win_handle = main_win.clone();
+                let win_state = setup_state.clone();
+                main_win.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } if !win_state.is_shutting_down() => {
+                        api.prevent_close();
+                        let _ = win_handle.hide();
+                        win_state.set_window_visible(false);
+                    }
+                    WindowEvent::Focused(true) => {
+                        win_state.set_window_visible(true);
+                    }
+                    _ => {}
+                });
+            }
+
             let bg_state = setup_state.clone();
+            let forwarder_state = setup_state.clone();
             let gateway_state = setup_state.clone();
             let signal_state = setup_state.clone();
             let emitter_handle = app.handle().clone();
             let mut rx = setup_state.subscribe_snapshots();
 
-            // 1. Start persistent macOS nettop rate collector + 1s non-blocking OS probe loop
+            // 1. Start persistent macOS nettop rate collector + adaptive non-blocking OS probe loop
             tauri::async_runtime::spawn(async move {
                 bg_state.start_background_monitor();
             });
 
-            // 2. Forward every live snapshot broadcast to Tauri frontend via `monitor://snapshot`
+            // 2. Forward every live snapshot broadcast to Tauri frontend via `monitor://snapshot`,
+            //    sync tray health indicator, and emit deduplicated desktop alerts on upload bursts
             tauri::async_runtime::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(snapshot) => {
                             let _ = emitter_handle.emit("monitor://snapshot", &snapshot);
+                            refresh_tray_health(&emitter_handle, &forwarder_state, Some(&snapshot));
+
+                            for group in &snapshot.app_groups {
+                                if group.burst_alert {
+                                    let key = format!("burst:{}", group.id);
+                                    let should_notify = forwarder_state
+                                        .notification_limiter
+                                        .lock()
+                                        .map(|mut limiter| limiter.should_notify_now(&key))
+                                        .unwrap_or(false);
+                                    if should_notify {
+                                        let mb = (group.burst_tx_bytes_10s as f64)
+                                            / (1024.0 * 1024.0);
+                                        let title =
+                                            format!("Lucent Burst Upload Alert: {}", group.name);
+                                        let body = format!(
+                                            "{} uploaded {:.1} MB in the last 10s (threshold: {} MB).",
+                                            group.name, mb, snapshot.burst_threshold_mb
+                                        );
+                                        tray::send_desktop_notification(
+                                            &emitter_handle,
+                                            &title,
+                                            &body,
+                                        );
+                                    }
+                                }
+                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -241,6 +425,9 @@ pub fn run() {
             control_chain_hop,
             set_burst_fuse_config,
             probe_docker_connections,
+            run_initial_audit,
+            get_latest_audit_report,
+            dismiss_audit_finding,
         ])
         .build(tauri::generate_context!())
     {
@@ -252,9 +439,26 @@ pub fn run() {
         }
     };
 
-    app.run(move |_app_handle, event| {
-        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+    app.run(move |app_handle, event| match event {
+        RunEvent::ExitRequested { .. } | RunEvent::Exit => {
             exit_state.shutdown();
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows {
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+                exit_state.set_window_visible(true);
+            }
+        }
+        _ => {
+            let _ = app_handle;
         }
     });
 }

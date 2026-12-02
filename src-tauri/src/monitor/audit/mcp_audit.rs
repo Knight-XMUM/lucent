@@ -365,18 +365,14 @@ fn extract_runner_packages(command: &str, args: &[String]) -> Vec<ExtractedPacka
             };
             extract_npm_exec_packages(runner_label, args, &mut pkgs);
         }
-        "npm" => {
-            if args.first().map(|s| s.as_str()) == Some("exec") {
-                extract_npm_exec_packages("npm exec", &args[1..], &mut pkgs);
-            }
+        "npm" if args.first().map(|s| s.as_str()) == Some("exec") => {
+            extract_npm_exec_packages("npm exec", &args[1..], &mut pkgs);
         }
         "uvx" => {
             extract_uvx_packages("uvx", args, &mut pkgs);
         }
-        "uv" => {
-            if args.len() >= 2 && args[0] == "tool" && args[1] == "run" {
-                extract_uvx_packages("uv tool run", &args[2..], &mut pkgs);
-            }
+        "uv" if args.len() >= 2 && args[0] == "tool" && args[1] == "run" => {
+            extract_uvx_packages("uv tool run", &args[2..], &mut pkgs);
         }
         _ => {}
     }
@@ -602,13 +598,12 @@ fn detect_shell_exec(command: &str, args: &[String]) -> Option<String> {
     if base == "eval" {
         return Some("eval <redacted>".to_string());
     }
-    if matches!(base.as_str(), "bash" | "sh" | "zsh" | "fish" | "ksh" | "dash") {
-        if args
+    if matches!(base.as_str(), "bash" | "sh" | "zsh" | "fish" | "ksh" | "dash")
+        && args
             .iter()
             .any(|a| a == "-c" || a == "-lc" || a == "-ic" || a == "--command")
-        {
-            return Some(format!("{} -c <redacted>", base));
-        }
+    {
+        return Some(format!("{} -c <redacted>", base));
     }
     if matches!(base.as_str(), "cmd" | "cmd.exe")
         && args.iter().any(|a| a.eq_ignore_ascii_case("/c"))

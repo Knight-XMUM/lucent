@@ -65,16 +65,7 @@ const ICON_GREEN_IMAGE: Image<'static> = include_image!("icons/tray-green.png");
 const ICON_YELLOW_IMAGE: Image<'static> = include_image!("icons/tray-yellow.png");
 const ICON_RED_IMAGE: Image<'static> = include_image!("icons/tray-red.png");
 
-/// Frozen Wave 2 self-overhead telemetry DTO matching `SelfMetrics` in `src/types/monitor.ts`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SelfMetrics {
-    pub cpu_usage_pct: f32,
-    pub memory_mb: f64,
-    pub poll_interval_ms: u64,
-    pub socket_probe_backend: String,
-    pub window_visible: bool,
-}
+pub use crate::monitor::SelfMetrics;
 
 /// Three-tier menu bar / system tray health indicator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -218,6 +209,7 @@ impl NotificationLimiter {
 /// Managed runtime handle for updating tray icon color and status menu label dynamically.
 pub struct TrayRuntimeState {
     level: Mutex<TrayHealthLevel>,
+    last_tooltip: Mutex<String>,
     status_item: MenuItem<Wry>,
 }
 
@@ -226,6 +218,9 @@ fn show_main_window(app: &AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+    }
+    if let Some(state) = app.try_state::<std::sync::Arc<crate::gateway::AppState>>() {
+        state.set_window_visible(true);
     }
 }
 
@@ -264,6 +259,11 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 let _ = app_handle.emit(TRAY_RUN_AUDIT_EVENT, ());
             }
             MENU_ID_QUIT => {
+                if let Some(state) =
+                    app_handle.try_state::<std::sync::Arc<crate::gateway::AppState>>()
+                {
+                    state.shutdown();
+                }
                 app_handle.exit(0);
             }
             _ => {}
@@ -282,6 +282,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
     app.manage(TrayRuntimeState {
         level: Mutex::new(TrayHealthLevel::Green),
+        last_tooltip: Mutex::new(TrayHealthLevel::Green.default_tooltip().to_string()),
         status_item,
     });
 
@@ -290,16 +291,34 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 /// Update the system tray icon color, status menu label, and hover tooltip.
 pub fn update_tray_state(app: &AppHandle, level: TrayHealthLevel, tooltip: &str) {
-    let level_changed = if let Some(state) = app.try_state::<TrayRuntimeState>() {
-        let mut guard = state.level.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = *guard != level;
-        if changed {
-            *guard = level;
-            let _ = state.status_item.set_text(level.status_label());
-        }
-        changed
+    let effective_tooltip = if tooltip.trim().is_empty() {
+        level.default_tooltip()
     } else {
-        true
+        tooltip
+    };
+
+    let (level_changed, tooltip_changed) = if let Some(state) = app.try_state::<TrayRuntimeState>()
+    {
+        let level_changed = {
+            let mut guard = state.level.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *guard != level;
+            if changed {
+                *guard = level;
+                let _ = state.status_item.set_text(level.status_label());
+            }
+            changed
+        };
+        let tooltip_changed = {
+            let mut guard = state.last_tooltip.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *guard != effective_tooltip;
+            if changed {
+                *guard = effective_tooltip.to_string();
+            }
+            changed
+        };
+        (level_changed, tooltip_changed)
+    } else {
+        (true, true)
     };
 
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
@@ -312,13 +331,10 @@ pub fn update_tray_state(app: &AppHandle, level: TrayHealthLevel, tooltip: &str)
         }
     }
 
-    let effective_tooltip = if tooltip.trim().is_empty() {
-        level.default_tooltip()
-    } else {
-        tooltip
-    };
-    if let Err(err) = tray.set_tooltip(Some(effective_tooltip)) {
-        tracing::warn!("Failed to update tray tooltip: {}", err);
+    if tooltip_changed {
+        if let Err(err) = tray.set_tooltip(Some(effective_tooltip)) {
+            tracing::warn!("Failed to update tray tooltip: {}", err);
+        }
     }
 }
 

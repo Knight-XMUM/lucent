@@ -316,19 +316,17 @@ fn walk_json_for_secrets(
     out_findings: &mut Vec<AuditFinding>,
 ) {
     match value {
-        Value::String(text) => {
-            if text.len() >= 12 {
-                scan_text_segment(
-                    text,
-                    context_hint,
-                    source_kind,
-                    file_path,
-                    line_number,
-                    detected_at_ms,
-                    seen_line_ids,
-                    out_findings,
-                );
-            }
+        Value::String(text) if text.len() >= 12 => {
+            scan_text_segment(
+                text,
+                context_hint,
+                source_kind,
+                file_path,
+                line_number,
+                detected_at_ms,
+                seen_line_ids,
+                out_findings,
+            );
         }
         Value::Array(items) => {
             for item in items {

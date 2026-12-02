@@ -75,6 +75,9 @@ pub struct ListenerOwner {
 pub struct OsCollectResult {
     pub docker_available: bool,
     pub active_container_count: usize,
+    pub socket_probe_backend: String,
+    pub self_cpu_usage_pct: f32,
+    pub self_memory_mb: f64,
     pub app_groups: Vec<AppGroupNode>,
     pub interface_stats: Vec<NetworkInterfaceStat>,
     pub processes: Vec<ProcessNode>,
@@ -222,8 +225,10 @@ impl OsProbe {
         extra_self_pids: &[u32],
     ) -> OsCollectResult {
         let self_pid = std::process::id();
-        let (proc_map, self_lineage) = self.read_os_processes(self_pid, extra_self_pids);
-        let (mut raw_conns, mut listeners) = read_active_tcp_and_listeners(self_pid);
+        let (proc_map, self_lineage, self_cpu_usage_pct, self_memory_mb) =
+            self.read_os_processes(self_pid, extra_self_pids);
+        let (mut raw_conns, mut listeners, socket_probe_backend) =
+            read_active_tcp_and_listeners(self_pid);
         raw_conns.retain(|c| !self_lineage.contains(&c.pid));
         listeners.retain(|_, owner| !self_lineage.contains(&owner.pid));
         let interface_stats = self.collect_interface_stats();
@@ -731,6 +736,9 @@ impl OsProbe {
         OsCollectResult {
             docker_available: docker_snap.available,
             active_container_count,
+            socket_probe_backend: socket_probe_backend.to_string(),
+            self_cpu_usage_pct,
+            self_memory_mb,
             app_groups,
             interface_stats,
             processes,
@@ -1388,13 +1396,24 @@ impl OsProbe {
         &self,
         self_pid: u32,
         extra_self_pids: &[u32],
-    ) -> (HashMap<u32, ProcInfo>, HashSet<u32>) {
+    ) -> (HashMap<u32, ProcInfo>, HashSet<u32>, f32, f64) {
         let mut map = HashMap::new();
         let Ok(mut sys) = self.system.write() else {
             let fallback = collect_self_lineage_pids(&HashMap::new(), self_pid, extra_self_pids);
-            return (map, fallback);
+            return (map, fallback, 0.0, 0.0);
         };
         sys.refresh_processes(ProcessesToUpdate::All);
+
+        // Capture Lucent's own CPU & resident memory from the already-refreshed System (zero extra syscalls)
+        // before excluding `self_pid` from the tracked AI process table.
+        let (self_cpu_usage_pct, self_memory_mb) = sys
+            .process(sysinfo::Pid::from_u32(self_pid))
+            .map(|p| {
+                let cpu = (p.cpu_usage() * 10.0).round() / 10.0;
+                let mem = ((p.memory() as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+                (cpu, mem)
+            })
+            .unwrap_or((0.0, 0.0));
 
         let parent_map: HashMap<u32, u32> = sys
             .processes()
@@ -1453,7 +1472,7 @@ impl OsProbe {
             );
         }
 
-        (map, self_lineage)
+        (map, self_lineage, self_cpu_usage_pct, self_memory_mb)
     }
 }
 
@@ -2556,8 +2575,10 @@ pub fn build_standalone_docker_groups(
     groups
 }
 
-#[cfg(target_os = "macos")]
-fn read_active_tcp_and_listeners(self_pid: u32) -> (Vec<RawTcpConn>, HashMap<u16, ListenerOwner>) {
+#[cfg(not(target_os = "windows"))]
+fn read_active_tcp_and_listeners_lsof(
+    self_pid: u32,
+) -> (Vec<RawTcpConn>, HashMap<u16, ListenerOwner>) {
     let output = match run_command_with_timeout(
         OsStr::new("lsof"),
         &["-iTCP", "-n", "-P", "+c", "0"],
@@ -2575,40 +2596,67 @@ fn read_active_tcp_and_listeners(self_pid: u32) -> (Vec<RawTcpConn>, HashMap<u16
     parse_lsof_tcp_with_listeners(&stdout, self_pid)
 }
 
+#[cfg(target_os = "macos")]
+fn read_active_tcp_and_listeners_with_override(
+    self_pid: u32,
+    backend_override: Option<&str>,
+) -> (Vec<RawTcpConn>, HashMap<u16, ListenerOwner>, &'static str) {
+    if backend_override
+        .map(|v| v.trim().eq_ignore_ascii_case("lsof"))
+        .unwrap_or(false)
+    {
+        let (conns, listeners) = read_active_tcp_and_listeners_lsof(self_pid);
+        return (conns, listeners, "lsof");
+    }
+
+    match crate::monitor::libproc_probe::read_active_tcp_and_listeners_libproc(self_pid) {
+        Ok((conns, listeners)) => (conns, listeners, "libproc"),
+        Err(err) => {
+            tracing::warn!(
+                "libproc TCP probe failed, falling back to lsof: {}",
+                err
+            );
+            let (conns, listeners) = read_active_tcp_and_listeners_lsof(self_pid);
+            (conns, listeners, "lsof")
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_active_tcp_and_listeners(
+    self_pid: u32,
+) -> (Vec<RawTcpConn>, HashMap<u16, ListenerOwner>, &'static str) {
+    let override_val = std::env::var("LUCENT_SOCKET_PROBE").ok();
+    read_active_tcp_and_listeners_with_override(self_pid, override_val.as_deref())
+}
+
 #[cfg(target_os = "windows")]
-fn read_active_tcp_and_listeners(self_pid: u32) -> (Vec<RawTcpConn>, HashMap<u16, ListenerOwner>) {
+fn read_active_tcp_and_listeners(
+    self_pid: u32,
+) -> (Vec<RawTcpConn>, HashMap<u16, ListenerOwner>, &'static str) {
     let output = match run_command_with_timeout(
         OsStr::new("netstat"),
         &["-ano", "-p", "tcp"],
         TCP_PROBE_TIMEOUT,
     ) {
         Ok(out) if out.status.success() => out,
-        Ok(_) => return (Vec::new(), HashMap::new()),
+        Ok(_) => return (Vec::new(), HashMap::new(), "netstat"),
         Err(err) => {
             tracing::warn!("netstat TCP probe failed: {}", err);
-            return (Vec::new(), HashMap::new());
+            return (Vec::new(), HashMap::new(), "netstat");
         }
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_netstat_tcp_with_listeners(&stdout, self_pid)
+    let (conns, listeners) = parse_netstat_tcp_with_listeners(&stdout, self_pid);
+    (conns, listeners, "netstat")
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn read_active_tcp_and_listeners(self_pid: u32) -> (Vec<RawTcpConn>, HashMap<u16, ListenerOwner>) {
-    let output = match run_command_with_timeout(
-        OsStr::new("lsof"),
-        &["-iTCP", "-n", "-P", "+c", "0"],
-        TCP_PROBE_TIMEOUT,
-    ) {
-        Ok(out) if out.status.success() => out,
-        Ok(_) => return (Vec::new(), HashMap::new()),
-        Err(err) => {
-            tracing::warn!("lsof TCP probe failed: {}", err);
-            return (Vec::new(), HashMap::new());
-        }
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_lsof_tcp_with_listeners(&stdout, self_pid)
+fn read_active_tcp_and_listeners(
+    self_pid: u32,
+) -> (Vec<RawTcpConn>, HashMap<u16, ListenerOwner>, &'static str) {
+    let (conns, listeners) = read_active_tcp_and_listeners_lsof(self_pid);
+    (conns, listeners, "lsof")
 }
 
 /// Parse `lsof -iTCP -n -P +c 0` into `(active_conns, listen_port_owners)` safely even when COMMAND contains spaces.
@@ -3129,5 +3177,46 @@ mod tests {
             libc::kill(pid as libc::pid_t, libc::SIGKILL);
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_socket_probe_backend_defaults_to_libproc_and_supports_lsof_override() {
+        let self_pid = std::process::id();
+
+        let (_, _, default_backend) = read_active_tcp_and_listeners_with_override(self_pid, None);
+        assert_eq!(default_backend, "libproc");
+
+        let (_, _, override_backend) =
+            read_active_tcp_and_listeners_with_override(self_pid, Some("lsof"));
+        assert_eq!(override_backend, "lsof");
+
+        // Verify OsProbe::collect captures socket_probe_backend and Lucent's own memory/CPU
+        // without extra syscalls while keeping self_pid excluded from tracked processes.
+        let probe = OsProbe::new();
+        let docker_probe = DockerProbe::new();
+        let collected = probe.collect(
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &docker_probe,
+            &HashSet::new(),
+            "127.0.0.1:3425",
+        );
+        if std::env::var("LUCENT_SOCKET_PROBE")
+            .map(|v| v.trim().eq_ignore_ascii_case("lsof"))
+            .unwrap_or(false)
+        {
+            assert_eq!(collected.socket_probe_backend, "lsof");
+        } else {
+            assert_eq!(collected.socket_probe_backend, "libproc");
+        }
+        assert!(collected.self_cpu_usage_pct >= 0.0);
+        assert!(
+            collected.self_memory_mb > 0.0,
+            "expected positive self_memory_mb, got {}",
+            collected.self_memory_mb
+        );
+        assert!(collected.processes.iter().all(|p| p.pid != self_pid));
     }
 }

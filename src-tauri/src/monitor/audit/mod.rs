@@ -325,11 +325,7 @@ impl AuditManager {
 
         let mut dedup_ids: HashSet<String> = HashSet::new();
         let mut findings = Vec::with_capacity(session_res.findings.len() + mcp_res.findings.len());
-        for finding in session_res
-            .findings
-            .into_iter()
-            .chain(mcp_res.findings.into_iter())
-        {
+        for finding in session_res.findings.into_iter().chain(mcp_res.findings) {
             if dedup_ids.insert(finding.id.clone()) {
                 findings.push(finding);
             }

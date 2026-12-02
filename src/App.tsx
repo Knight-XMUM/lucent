@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   clearTrafficRecords,
   controlChainHop,
@@ -388,7 +389,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleRescanAudit = async () => {
+  const handleRescanAudit = useCallback(async () => {
     setAuditScanning(true);
     try {
       const fresh = await runInitialAudit(30);
@@ -401,7 +402,49 @@ export const App: React.FC = () => {
     } finally {
       setAuditScanning(false);
     }
-  };
+  }, [isEn, pushError]);
+
+  const rescanAuditRef = useRef(handleRescanAudit);
+  useEffect(() => {
+    rescanAuditRef.current = handleRescanAudit;
+  }, [handleRescanAudit]);
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      !("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+    ) {
+      return;
+    }
+
+    let disposed = false;
+    let unlisten: UnlistenFn | null = null;
+
+    void (async () => {
+      try {
+        const stop = await listen("tray://run-audit", () => {
+          if (disposed) return;
+          setAuditDrawerOpen(true);
+          void rescanAuditRef.current();
+        });
+        if (disposed) {
+          stop();
+          return;
+        }
+        unlisten = stop;
+      } catch {
+        // Graceful no-op outside Tauri desktop runtime
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+    };
+  }, []);
 
   const handleDismissAuditFinding = async (findingId: string) => {
     setDismissingFindingId(findingId);

@@ -256,6 +256,34 @@ impl PlatformCapabilities {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfMetrics {
+    pub cpu_usage_pct: f32,
+    pub memory_mb: f64,
+    pub poll_interval_ms: u64,
+    pub socket_probe_backend: String,
+    pub window_visible: bool,
+}
+
+impl Default for SelfMetrics {
+    fn default() -> Self {
+        Self {
+            cpu_usage_pct: 0.0,
+            memory_mb: 0.0,
+            poll_interval_ms: 1000,
+            socket_probe_backend: if cfg!(target_os = "macos") {
+                "libproc".to_string()
+            } else if cfg!(target_os = "windows") {
+                "netstat".to_string()
+            } else {
+                "lsof".to_string()
+            },
+            window_visible: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorSnapshot {
@@ -273,6 +301,8 @@ pub struct MonitorSnapshot {
     pub auto_resume_secs: u64,
     #[serde(default = "PlatformCapabilities::current")]
     pub capabilities: PlatformCapabilities,
+    #[serde(default)]
+    pub self_metrics: SelfMetrics,
     pub app_groups: Vec<AppGroupNode>,
     pub interface_stats: Vec<NetworkInterfaceStat>,
     pub processes: Vec<ProcessNode>,
