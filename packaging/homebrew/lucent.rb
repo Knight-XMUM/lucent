@@ -1,7 +1,7 @@
 cask "lucent" do
   arch arm: "aarch64", intel: "x64"
 
-  version "0.5.6"
+  version "0.6.0"
 
   # Update both SHA256 values from SHA256SUMS.txt attached to each GitHub Release:
   #   https://github.com/Knight-XMUM/lucent/releases/tag/v#{version}
