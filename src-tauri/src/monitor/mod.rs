@@ -5,6 +5,7 @@ pub mod cmd_timeout;
 pub mod controls;
 pub mod docker_probe;
 pub mod errors;
+pub mod libproc_probe;
 pub mod net_rates;
 pub mod os_probe;
 pub mod providers;

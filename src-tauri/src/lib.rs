@@ -1,5 +1,6 @@
 pub mod gateway;
 pub mod monitor;
+pub mod tray;
 
 use crate::gateway::{start_gateway_server, AppState};
 use crate::monitor::controls::SingleInstanceLock;
