@@ -1,0 +1,216 @@
+name: Release macOS DMG
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_draft:
+        description: 'Create GitHub Release as draft'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Frontend & Rust Tests
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install dependencies, test, and build frontend
+        run: npm ci && npm test && npm run build
+
+      - name: Run Rust unit and integration tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  build-macos-dmg:
+    name: Build macOS DMG (${{ matrix.target }})
+    needs: verify
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: aarch64
+          - target: x86_64-apple-darwin
+            arch: x64
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust stable (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: ${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Inspect optional signing and updater secrets
+        id: check-secrets
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "has_apple_signing=true" >> "$GITHUB_OUTPUT"
+            if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+              echo "Apple Developer ID signing + notarization enabled."
+            else
+              echo "Apple Developer ID signing enabled (notarization secrets not set; skipping notarization)."
+            fi
+          else
+            echo "has_apple_signing=false" >> "$GITHUB_OUTPUT"
+            echo "Apple Developer ID signing secrets not configured; falling back to unsigned/ad-hoc DMG."
+          fi
+
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "has_updater_key=true" >> "$GITHUB_OUTPUT"
+            printf 'tauri_args=--target %s --bundles dmg,app --config '\''{"bundle":{"createUpdaterArtifacts":true}}'\''\n' "${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+            echo "Tauri updater signing enabled (includeUpdaterJson=true)."
+          else
+            echo "has_updater_key=false" >> "$GITHUB_OUTPUT"
+            printf 'tauri_args=--target %s --bundles dmg\n' "${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+            echo "Tauri updater signing key not configured; building DMG without updater metadata."
+          fi
+
+      - name: Build and publish signed macOS DMG
+        if: steps.check-secrets.outputs.has_apple_signing == 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: Lucent v__VERSION__
+          releaseBody: |
+            ## Lucent v__VERSION__
+
+            Local-first, real-time network, multi-hop & Docker pipeline monitor for AI apps and agents.
+
+            ### macOS Installation
+            - **Apple Silicon (M1/M2/M3/M4)**: Download `Lucent___VERSION___aarch64.dmg`
+            - **Intel Mac**: Download `Lucent___VERSION___x64.dmg`
+            - Verify integrity with `shasum -a 256 -c SHA256SUMS.txt`.
+          releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.release_draft == true }}
+          prerelease: false
+          includeUpdaterJson: ${{ steps.check-secrets.outputs.has_updater_key == 'true' }}
+          args: ${{ steps.check-secrets.outputs.tauri_args }}
+
+      - name: Build and publish unsigned/ad-hoc macOS DMG
+        if: steps.check-secrets.outputs.has_apple_signing != 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: Lucent v__VERSION__
+          releaseBody: |
+            ## Lucent v__VERSION__
+
+            Local-first, real-time network, multi-hop & Docker pipeline monitor for AI apps and agents.
+
+            ### macOS Installation
+            - **Apple Silicon (M1/M2/M3/M4)**: Download `Lucent___VERSION___aarch64.dmg`
+            - **Intel Mac**: Download `Lucent___VERSION___x64.dmg`
+            - Verify integrity with `shasum -a 256 -c SHA256SUMS.txt`.
+            - If this release was built without an Apple Developer ID signature, clear Gatekeeper quarantine after dragging to `/Applications`:
+              `xattr -dr com.apple.quarantine /Applications/Lucent.app`
+          releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.release_draft == true }}
+          prerelease: false
+          includeUpdaterJson: ${{ steps.check-secrets.outputs.has_updater_key == 'true' }}
+          args: ${{ steps.check-secrets.outputs.tauri_args }}
+
+      - name: Generate SHA256 checksum for ${{ matrix.arch }} DMG
+        run: |
+          DMG_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/dmg"
+          mkdir -p checksums
+          (
+            cd "$DMG_DIR"
+            shasum -a 256 *.dmg
+          ) > "checksums/SHA256SUMS-${{ matrix.arch }}.txt"
+          cat "checksums/SHA256SUMS-${{ matrix.arch }}.txt"
+
+      - name: Upload checksum fragment
+        uses: actions/upload-artifact@v4
+        with:
+          name: sha256-${{ matrix.arch }}
+          path: checksums/SHA256SUMS-${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+  publish-checksums:
+    name: Publish SHA256SUMS.txt to Release
+    needs: build-macos-dmg
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download per-architecture checksum fragments
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sha256-*
+          path: checksums
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS.txt and attach to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="$(jq -r '.version' src-tauri/tauri.conf.json)"
+          RELEASE_TAG="v${VERSION}"
+          cat checksums/SHA256SUMS-*.txt | sort -k2 > SHA256SUMS.txt
+          test -s SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "${RELEASE_TAG}" SHA256SUMS.txt --clobber
