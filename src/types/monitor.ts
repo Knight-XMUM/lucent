@@ -56,7 +56,9 @@ export interface ChainHopAction {
     | "dockerPause"
     | "dockerNetDisconnect"
     | "routerBlockTarget"
-    | "blockWholePipeline";
+    | "blockWholePipeline"
+    /** Resume whatever the burst auto-freeze stopped for `appGroupId` (targetId = group id). */
+    | "resumeAutoFrozen";
   targetId: string;
   appGroupId?: string;
   enable: boolean;

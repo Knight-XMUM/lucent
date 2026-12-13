@@ -107,7 +107,8 @@ pub struct AuditReport {
 
 /// Current preview masking scheme (v0.6.0 reports carry no version). Bump whenever masking
 /// changes so stale persisted previews are dropped instead of shown.
-pub const AUDIT_MASK_VERSION: u32 = 2;
+/// 3: AWS Secret Access Keys are masked like generic secrets (last 4 characters at most).
+pub const AUDIT_MASK_VERSION: u32 = 3;
 
 /// ID a finding had under an older preview, or `None` when the preview did not change.
 pub(crate) fn legacy_finding_id(
@@ -942,6 +943,62 @@ mod tests {
         assert_ne!(keys[0].id, keys[1].id);
         assert!(keys.iter().all(|f| f.masked_preview == "AKIA****"));
         assert_eq!(report.summary.high_count, 2);
+    }
+
+    #[test]
+    fn aws_secret_access_key_preview_keeps_at_most_the_last_four_characters() {
+        let tmp = TempTestDir::new("aws_secret_mask");
+        let claude_dir = tmp.path().join("claude");
+        let storage_dir = tmp.path().join("lucent_state");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("aws.jsonl"),
+            "{\"type\":\"tool_result\",\"content\":\"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"}\n",
+        )
+        .unwrap();
+
+        let probe = AuditManager::with_custom_config(
+            None,
+            session_roots(&claude_dir),
+            McpAuditTargets::default(),
+        )
+        .run_audit(Some(30), None);
+        let hit = probe
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "secret.aws_secret_access_key")
+            .expect("AWS secret should be reported");
+        assert_eq!(hit.masked_preview, "****EKEY");
+        assert!(
+            !probe.findings.iter().any(|f| f.rule_id == "secret.env_assignment"),
+            "the AWS rule owns this span, so it is reported once"
+        );
+
+        // A dismissal recorded under the earlier preview (first 4 + last 4) carries over.
+        let legacy_id = stable_finding_id(
+            hit.source_kind,
+            &hit.file_path,
+            hit.line_number,
+            &hit.rule_id,
+            "wJal****EKEY",
+        );
+        fs::create_dir_all(&storage_dir).unwrap();
+        fs::write(
+            storage_dir.join(DISMISSED_FILE_NAME),
+            serde_json::to_string(&vec![legacy_id]).unwrap(),
+        )
+        .unwrap();
+        let report = AuditManager::with_custom_config(
+            Some(storage_dir),
+            session_roots(&claude_dir),
+            McpAuditTargets::default(),
+        )
+        .run_audit(Some(30), None);
+        assert!(report
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "secret.aws_secret_access_key")
+            .all(|f| f.dismissed));
     }
 
     #[test]

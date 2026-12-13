@@ -26,6 +26,17 @@ function focusableElements(container: HTMLElement): HTMLElement[] {
   ).filter((el) => el.getClientRects().length > 0);
 }
 
+/**
+ * Where focus goes back to when a dialog closes: its opener, or the opener's nearest
+ * focusable ancestor when the opener got disabled meanwhile (e.g. a "Pause" button that
+ * turns busy in the same render that closes the dialog), instead of dropping to <body>.
+ */
+function focusRestoreTarget(el: HTMLElement | null): HTMLElement | null {
+  if (!el?.isConnected) return null;
+  if (!el.matches(":disabled")) return el;
+  return el.parentElement?.closest<HTMLElement>(FOCUSABLE_SELECTOR) ?? null;
+}
+
 /** Container refs of every modal that is currently open. */
 const openModals = new Set<RefObject<HTMLElement | null>>();
 
@@ -119,9 +130,7 @@ export function useModalFocus({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
       openModals.delete(containerRef);
-      if (previouslyFocused?.isConnected) {
-        previouslyFocused.focus();
-      }
+      focusRestoreTarget(previouslyFocused)?.focus();
     };
   }, [open, containerRef, initialFocusRef]);
 }

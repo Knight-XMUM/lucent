@@ -176,6 +176,9 @@ pub enum ChainHopActionKind {
     DockerNetDisconnect,
     RouterBlockTarget,
     BlockWholePipeline,
+    /// Resume whatever the burst auto-freeze stopped for `app_group_id` (falls back to
+    /// `target_id`) and clear its countdown; `enable` is ignored.
+    ResumeAutoFrozen,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

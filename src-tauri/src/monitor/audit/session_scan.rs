@@ -152,6 +152,15 @@ impl<'a> FindingPreview<'a> {
         }
     }
 
+    /// Generic secret value with no public prefix (e.g. an AWS Secret Access Key).
+    fn generic(raw: &'a str) -> Self {
+        Self {
+            masked: mask_generic_secret(raw),
+            raw,
+            legacy: legacy_mask_secret(raw),
+        }
+    }
+
     /// `KEY=<value>` assignment of a generic secret.
     fn env_assignment(key: &str, raw: &'a str) -> Self {
         Self {
@@ -677,7 +686,8 @@ fn scan_text_segment(
                 covered_spans.push((m.start(), m.end()));
                 push_finding(
                     &RULE_AWS_SECRET_KEY,
-                    FindingPreview::typed(raw),
+                    // No public prefix: show at most the last 4 characters.
+                    FindingPreview::generic(raw),
                     context_hint,
                     source_kind,
                     file_path,

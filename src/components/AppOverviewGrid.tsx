@@ -88,7 +88,8 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
   const orderedAppGroups = useStableOrder(
     appGroups,
     appGroupKey,
-    hasBurstAlert
+    hasBurstAlert,
+    "overview:app-groups"
   );
 
   const defaultProvider =

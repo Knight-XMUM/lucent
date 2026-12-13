@@ -242,6 +242,30 @@ test("selectStoppedPids includes Lucent-frozen relay hops from the app's pipelin
   assert.deepEqual(resolveRestoreActions(app({}), [proc({ pid: 100 })]), []);
 });
 
+test("resolveRestoreActions falls back to resuming the auto-freeze target without a pipeline", () => {
+  // Countdown still showing, but the snapshot has no pipeline and no Lucent-frozen process
+  // (e.g. the frozen PID already exited): "Resume Now" must still do something.
+  const directApp = app({ autoResumeRemainingSecs: 18 });
+  const actions = resolveRestoreActions(directApp, [proc({ pid: 100 })]);
+  assert.deepEqual(actions, [
+    {
+      kind: "resumeAutoFrozen",
+      targetId: "app:electron",
+      appGroupId: "app:electron",
+      enable: false,
+    },
+  ]);
+  assert.equal(isAppActionBusy(directApp, controlActionKey(actions[0])), true);
+
+  // A Lucent-frozen process is resumed directly instead (its processStop clears the countdown).
+  assert.deepEqual(
+    resolveRestoreActions(directApp, [proc({ pid: 100, stopped: true, stoppedByLucent: true })]).map(
+      (a) => a.kind
+    ),
+    ["processStop"]
+  );
+});
+
 test("hasLucentControl ignores processes that were only stopped outside Lucent", () => {
   // Ctrl+Z'd process whose host hop reads as paused: nothing for "Resume" to undo.
   const userStopped = app({

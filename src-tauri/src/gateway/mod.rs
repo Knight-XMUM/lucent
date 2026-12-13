@@ -596,6 +596,18 @@ impl AppState {
             ChainHopActionKind::RouterBlockTarget => {
                 self.set_target_blocked(&action.target_id, action.enable);
             }
+            ChainHopActionKind::ResumeAutoFrozen => {
+                // "Resume Now" for an app without a pipeline (or whose frozen PID is missing
+                // from the snapshot the UI acted on).
+                let group_id = action
+                    .app_group_id
+                    .clone()
+                    .unwrap_or_else(|| action.target_id.clone());
+                self.resume_auto_frozen_target(&group_id)?;
+                if let Ok(mut b) = self.burst_tracker.write() {
+                    b.clear_auto_frozen(&group_id);
+                }
+            }
             ChainHopActionKind::BlockWholePipeline => {
                 let target_id_trimmed = action.target_id.trim();
                 let target_block = self.cached_os.read().ok().and_then(|g| {
@@ -1806,33 +1818,64 @@ async fn monitor_events_sse(
     )
 }
 
+// Provider writes are fsync'd (atomic 0600 files), so they run on the blocking pool too.
 async fn monitor_upsert_provider(
     State(state): State<Arc<AppState>>,
     Json(input): Json<UpsertProviderInput>,
 ) -> Response {
-    match state.providers.upsert(input) {
-        Ok(_) => Json(state.broadcast_now()).into_response(),
-        Err(err) => admin_error_response(
-            StatusCode::BAD_REQUEST,
-            AppError::from_provider_error(&err),
-        ),
-    }
+    admin_snapshot_response(
+        admin_blocking(&state, move |state| {
+            state
+                .providers
+                .upsert(input)
+                .map_err(|err| AppError::from_provider_error(&err))?;
+            Ok(state.broadcast_now())
+        })
+        .await,
+    )
 }
 
 async fn monitor_delete_provider(
     State(state): State<Arc<AppState>>,
     Path(slug): Path<String>,
-) -> Json<MonitorSnapshot> {
-    state.providers.delete(&slug);
-    Json(state.broadcast_now())
+) -> Response {
+    admin_snapshot_response(
+        admin_blocking(&state, move |state| {
+            state.providers.delete(&slug);
+            Ok(state.broadcast_now())
+        })
+        .await,
+    )
 }
 
 async fn monitor_set_default_provider(
     State(state): State<Arc<AppState>>,
     Path(slug): Path<String>,
-) -> Json<MonitorSnapshot> {
-    state.providers.set_default(&slug);
-    Json(state.broadcast_now())
+) -> Response {
+    admin_snapshot_response(
+        admin_blocking(&state, move |state| {
+            state.providers.set_default(&slug);
+            Ok(state.broadcast_now())
+        })
+        .await,
+    )
+}
+
+/// HTTP status for an admin error: an internal failure (e.g. a background task that died)
+/// is a 500; everything else is a problem with the request or its target (400).
+fn admin_error_status(err: &AppError) -> StatusCode {
+    if &*err.code == "INTERNAL_ERROR" {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
+fn admin_snapshot_response(res: Result<MonitorSnapshot, AppError>) -> Response {
+    match res {
+        Ok(snap) => Json(snap).into_response(),
+        Err(err) => admin_error_response(admin_error_status(&err), err),
+    }
 }
 
 /// Run blocking admin work (process-table refresh + signals, `docker` CLI, fsync'd files)
@@ -1858,15 +1901,13 @@ async fn monitor_stop_process(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<StopProcessPayload>,
 ) -> Response {
-    let res = admin_blocking(&state, move |state| {
-        state.set_process_stopped_by_user(payload.pid, payload.stopped)?;
-        Ok(state.broadcast_now())
-    })
-    .await;
-    match res {
-        Ok(snap) => Json(snap).into_response(),
-        Err(err) => admin_error_response(StatusCode::BAD_REQUEST, err),
-    }
+    admin_snapshot_response(
+        admin_blocking(&state, move |state| {
+            state.set_process_stopped_by_user(payload.pid, payload.stopped)?;
+            Ok(state.broadcast_now())
+        })
+        .await,
+    )
 }
 
 async fn monitor_clear_traffic(State(state): State<Arc<AppState>>) -> Json<MonitorSnapshot> {
@@ -1878,10 +1919,9 @@ async fn monitor_control_chain_hop(
     State(state): State<Arc<AppState>>,
     Json(action): Json<ChainHopAction>,
 ) -> Response {
-    match admin_blocking(&state, move |state| state.control_chain_hop(action)).await {
-        Ok(snap) => Json(snap).into_response(),
-        Err(err) => admin_error_response(StatusCode::BAD_REQUEST, err),
-    }
+    admin_snapshot_response(
+        admin_blocking(&state, move |state| state.control_chain_hop(action)).await,
+    )
 }
 
 async fn monitor_set_burst_fuse(
@@ -2835,6 +2875,44 @@ mod tests {
             .control_chain_hop(restore_action())
             .expect("restore of a Lucent-frozen host hop should succeed");
         assert!(!state.os_probe.is_stopped_by_lucent(MISSING_PID));
+    }
+
+    #[test]
+    fn test_resume_auto_frozen_without_a_pipeline_resumes_target_and_clears_countdown() {
+        let state = AppState::for_test();
+        let frozen = MISSING_PID - 2;
+        state.os_probe.mark_stopped_by_lucent_for_test(frozen);
+        state.burst_tracker.write().unwrap().register_auto_frozen_target(
+            "app:direct",
+            AutoFrozenTarget::Process(frozen),
+            Instant::now(),
+        );
+
+        state
+            .control_chain_hop(ChainHopAction {
+                kind: ChainHopActionKind::ResumeAutoFrozen,
+                target_id: "app:direct".to_string(),
+                app_group_id: Some("app:direct".to_string()),
+                enable: false,
+            })
+            .expect("resuming needs no pipeline block");
+        assert!(!state.os_probe.is_stopped_by_lucent(frozen));
+        assert!(state
+            .burst_tracker
+            .read()
+            .unwrap()
+            .auto_frozen_target("app:direct")
+            .is_none());
+    }
+
+    #[test]
+    fn test_admin_errors_report_internal_failures_as_500() {
+        let internal = AppError::internal("后台任务意外中断。", "Background task died.", "JoinError");
+        assert_eq!(admin_error_status(&internal), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            admin_error_status(&AppError::pipeline_not_found("pipe:x")),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[test]

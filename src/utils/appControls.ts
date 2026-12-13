@@ -164,13 +164,23 @@ export function resolveRestoreActions(
       appGroupId: app.id,
       enable: false,
     });
+  } else if (actions.length === 0 && app.autoResumeRemainingSecs != null) {
+    // No pipeline and no frozen process in this snapshot (e.g. it was taken just before the
+    // freeze landed, or the frozen PID already exited): let the backend resume the group's
+    // registered auto-freeze target and clear the countdown, instead of doing nothing.
+    actions.push({
+      kind: "resumeAutoFrozen",
+      targetId: app.id,
+      appGroupId: app.id,
+      enable: false,
+    });
   }
   return actions;
 }
 
 /** Every busy key an action on this app card could currently be running under. */
 export function appActionKeys(app: AppGroupNode): Set<string> {
-  const keys = new Set<string>();
+  const keys = new Set<string>([`resumeAutoFrozen:${app.id}`]);
   for (const pid of app.pids) keys.add(`processStop:${pid}`);
   for (const block of app.pipelineBlocks) {
     keys.add(`blockWholePipeline:${block.id}`);
