@@ -104,6 +104,7 @@ Lucent surfaces structured error codes in the desktop UI (with expandable techni
 | `DOCKER_ACTION_FAILED` | Docker CLI returned a non-zero exit error. | Expand technical details to inspect Docker's stderr output. |
 | `PIPELINE_NOT_FOUND` | Selected pipeline block is no longer active. | Refresh the view to inspect current connections. |
 | `PIPELINE_NO_CONTROLLABLE_HOP` | Pipeline currently has no controllable Docker, router, or process hop. | Wait for traffic to establish or control an individual process in detail view. |
+| `APP_SHUTTING_DOWN` | Lucent is quitting, so new freeze / pause / block actions are refused (resumes still run). | Reopen Lucent; every frozen process and container is restored on exit. |
 | `PROVIDER_INVALID_SLUG` | Provider slug is empty after normalization. | Enter letters, digits, or hyphens (e.g. `openai`, `deepseek`). |
 | `PROVIDER_SELF_LOOP` | A provider's `upstreamUrl` points back to Lucent's own local listener port (`400` on proxy). | Edit the provider's Upstream URL to the real upstream host or local model port (e.g. `11434`). |
 | `PROVIDER_INVALID_URL` | Provider Upstream URL is missing `http://`/`https://` or a valid host. | Enter a complete URL such as `https://api.openai.com`. |

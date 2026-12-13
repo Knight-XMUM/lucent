@@ -165,6 +165,7 @@ pub const ALL_BACKEND_ERROR_CODES: &[&str] = &[
     "DOCKER_ACTION_FAILED",
     "PIPELINE_NOT_FOUND",
     "PIPELINE_NO_CONTROLLABLE_HOP",
+    "APP_SHUTTING_DOWN",
     "PROVIDER_INVALID_SLUG",
     "PROVIDER_SELF_LOOP",
     "PROVIDER_INVALID_URL",
@@ -495,6 +496,17 @@ impl AppError {
             "Active pipeline was not found; the connection may have just closed.",
             "Refresh the view to inspect current active connections.",
             format!("No matching pipeline block found for target '{}'", target_id),
+        )
+    }
+
+    pub fn shutting_down() -> Self {
+        Self::new(
+            "APP_SHUTTING_DOWN",
+            "Lucent 正在退出，已拒绝新的冻结或暂停操作。",
+            "Lucent 退出时会自动恢复所有已冻结的进程和容器；如需继续操作，请重新打开 Lucent。",
+            "Lucent is shutting down, so new freeze or pause actions are refused.",
+            "Lucent restores every frozen process and container on exit; reopen Lucent to continue.",
+            "control action rejected after shutdown began",
         )
     }
 

@@ -1,4 +1,5 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useId, useMemo, useRef, useState } from "react";
+import { useModalFocus } from "../hooks/useModalFocus";
 import type { AuditFinding, AuditReport, AuditSeverity } from "../types/audit";
 import {
   formatAuditCategory,
@@ -63,25 +64,17 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   const isEn = locale === "en";
   const titleId = useId();
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const [activeTab, setActiveTab] = useState<AuditFilterTab>("all");
   const [showDismissed, setShowDismissed] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-
-    closeBtnRef.current?.focus();
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
+  useModalFocus({
+    open,
+    containerRef: panelRef,
+    initialFocusRef: closeBtnRef,
+    onEscape: onClose,
+  });
 
   const findings = report?.findings ?? [];
 
@@ -153,6 +146,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
       }}
     >
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -417,7 +411,9 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                       ) : (
                         <button
                           type="button"
-                          disabled={isDismissing}
+                          // One dismissal at a time: overlapping responses could otherwise
+                          // arrive out of order and show a just-dismissed finding as active.
+                          disabled={dismissingId !== null}
                           onClick={() => void onDismissFinding(finding.id)}
                           className="shrink-0 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-0.5 text-[11px] font-medium text-[#475569] transition-colors hover:border-slate-300 hover:bg-white hover:text-[#0F172A] disabled:opacity-50"
                         >

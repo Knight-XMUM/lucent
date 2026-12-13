@@ -50,6 +50,25 @@ interface CurveSpec {
   dimmed: boolean;
 }
 
+function sameCurves(a: CurveSpec[], b: CurveSpec[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.d !== y.d ||
+      x.via !== y.via ||
+      x.active !== y.active ||
+      x.highlighted !== y.highlighted ||
+      x.dimmed !== y.dimmed
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
@@ -183,7 +202,12 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
     const cRect = container.getBoundingClientRect();
     const procListRect = procListRef.current?.getBoundingClientRect() ?? null;
     const epListRect = endpointListRef.current?.getBoundingClientRect() ?? null;
-    setSvgSize({ width: cRect.width, height: cRect.height });
+    // Functional no-op updates: unchanged geometry must not trigger another render pass.
+    setSvgSize((prev) =>
+      prev.width === cRect.width && prev.height === cRect.height
+        ? prev
+        : { width: cRect.width, height: cRect.height }
+    );
 
     const nextCurves: CurveSpec[] = [];
 
@@ -290,7 +314,7 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
       );
     }
 
-    setCurves(nextCurves);
+    setCurves((prev) => (sameCurves(prev, nextCurves) ? prev : nextCurves));
   }, [
     processes,
     endpoints,
@@ -302,20 +326,42 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
     expanded,
   ]);
 
+  // Measuring every card forces a synchronous layout, so all triggers (new snapshot data,
+  // container resize, list scroll) are coalesced into at most one measurement per frame.
+  // The observer is created once and always calls the latest `recomputeCurves` via a ref,
+  // instead of being torn down and re-created on every 1 s snapshot.
+  const recomputeRef = useRef(recomputeCurves);
+  const rafRef = useRef<number | null>(null);
+
   useLayoutEffect(() => {
-    const raf = window.requestAnimationFrame(recomputeCurves);
-    return () => window.cancelAnimationFrame(raf);
-  }, [recomputeCurves]);
+    recomputeRef.current = recomputeCurves;
+  });
+
+  const scheduleRecompute = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      recomputeRef.current();
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    scheduleRecompute();
+  }, [recomputeCurves, scheduleRecompute]);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    const observer = new ResizeObserver(() => {
-      recomputeCurves();
-    });
+    const observer = new ResizeObserver(scheduleRecompute);
     observer.observe(container);
-    return () => observer.disconnect();
-  }, [recomputeCurves]);
+    return () => {
+      observer.disconnect();
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [scheduleRecompute]);
 
   const toggleFilter = (candidate: FlowFilter) => {
     if (
@@ -442,7 +488,7 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
           ) : (
             <div
               ref={procListRef}
-              onScroll={recomputeCurves}
+              onScroll={scheduleRecompute}
               className={`flex flex-col gap-2 pr-1 ${
                 expanded ? "" : "max-h-[480px] overflow-y-auto"
               }`}
@@ -475,6 +521,8 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
                       })
                     }
                     onKeyDown={(e) => {
+                      // Let Enter/Space on the inner Pause/Resume button press that button.
+                      if (e.target !== e.currentTarget) return;
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
                         toggleFilter({
@@ -717,7 +765,7 @@ export const DataFlowGraph: React.FC<DataFlowGraphProps> = ({
           ) : (
             <div
               ref={endpointListRef}
-              onScroll={recomputeCurves}
+              onScroll={scheduleRecompute}
               className={`flex flex-col gap-2 pr-1 ${
                 expanded ? "" : "max-h-[480px] overflow-y-auto"
               }`}

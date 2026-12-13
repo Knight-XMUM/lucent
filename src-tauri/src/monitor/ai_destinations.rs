@@ -519,44 +519,56 @@ fn send_and_read_http_json<S: Read + Write>(
         .read_to_end(&mut raw)
         .map_err(|e| format!("read error: {}", e))?;
 
-    let text = String::from_utf8_lossy(&raw);
-    let (headers, body) = text
-        .split_once("\r\n\r\n")
+    // Split headers/body and de-chunk on raw bytes; UTF-8 decoding happens last so chunk
+    // sizes (byte counts) can never land inside a multi-byte character and panic.
+    let header_end = find_subslice(&raw, b"\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response".to_string())?;
+    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    let body = &raw[header_end + 4..];
 
     let status_line = headers.lines().next().unwrap_or_default();
     if !status_line.contains(" 200 ") {
         return Err(format!("non-200 status: {}", status_line));
     }
 
-    if headers
+    let body = if headers
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
     {
-        decode_chunked_body(body)
+        decode_chunked_body(body)?
     } else {
-        Ok(body.to_string())
-    }
+        body.to_vec()
+    };
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-fn decode_chunked_body(raw: &str) -> Result<String, String> {
-    let mut out = String::new();
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len());
     let mut rest = raw;
-    while let Some((size_line, after_size)) = rest.split_once("\r\n") {
+    while let Some(line_end) = find_subslice(rest, b"\r\n") {
+        let size_line =
+            std::str::from_utf8(&rest[..line_end]).map_err(|_| "invalid chunk size".to_string())?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| "invalid chunk size".to_string())?;
         if size == 0 {
             break;
         }
+        let after_size = &rest[line_end + 2..];
         if after_size.len() < size {
-            out.push_str(after_size);
+            out.extend_from_slice(after_size);
             break;
         }
-        out.push_str(&after_size[..size]);
-        rest = after_size[size..]
-            .strip_prefix("\r\n")
-            .unwrap_or(&after_size[size..]);
+        out.extend_from_slice(&after_size[..size]);
+        let tail = &after_size[size..];
+        rest = tail.strip_prefix(b"\r\n").unwrap_or(tail);
     }
     Ok(out)
 }
@@ -650,7 +662,24 @@ secret: 'my-secret'
 
     #[test]
     fn test_decode_chunked_body_reassembles_json() {
-        let chunked = "10\r\n{\"connections\":[\r\n2\r\n]}\r\n0\r\n\r\n";
-        assert_eq!(decode_chunked_body(chunked).unwrap(), "{\"connections\":[]}");
+        let chunked = b"10\r\n{\"connections\":[\r\n2\r\n]}\r\n0\r\n\r\n";
+        assert_eq!(
+            decode_chunked_body(chunked).unwrap(),
+            b"{\"connections\":[]}".to_vec()
+        );
+    }
+
+    #[test]
+    fn test_decode_chunked_body_handles_multibyte_char_split_across_chunks() {
+        // "微" (E5 BE AE) split 2 + 1 bytes across chunks used to panic on a &str slice
+        // (and abort the whole app in release builds with `panic = "abort"`).
+        let chunked = b"2\r\n\xE5\xBE\r\n1\r\n\xAE\r\n0\r\n\r\n";
+        let decoded = decode_chunked_body(chunked).unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), "微");
+
+        // A chunk size pointing into the middle of a character (or past the end) is tolerated.
+        let truncated = b"5\r\n\xE5\xBE\r\n";
+        assert!(decode_chunked_body(truncated).is_ok());
+        assert!(decode_chunked_body(b"zz\r\nabc").is_err());
     }
 }

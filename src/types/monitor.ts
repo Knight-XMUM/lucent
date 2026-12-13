@@ -72,6 +72,11 @@ export interface ProcessNode {
   routedConnCount: number;
   directConnCount: number;
   stopped: boolean;
+  /**
+   * Frozen by Lucent itself (manual pause or burst auto-freeze), as opposed to merely stopped
+   * at the OS level (e.g. Ctrl+Z in a terminal). App-level "Resume" only targets these.
+   */
+  stoppedByLucent: boolean;
   txBytesPerSec: number;
   rxBytesPerSec: number;
   totalTxBytes: number;

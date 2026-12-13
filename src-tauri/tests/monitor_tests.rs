@@ -1802,6 +1802,7 @@ fn test_strict_pid_validation_top_tx_auto_freeze_and_auto_resume() {
         routed_conn_count: 0,
         direct_conn_count: conns,
         stopped,
+        stopped_by_lucent: stopped,
         tx_bytes_per_sec: tx_rate,
         rx_bytes_per_sec: 0,
         total_tx_bytes: tx_rate * 2,

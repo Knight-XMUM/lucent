@@ -9,5 +9,10 @@
     "skipLibCheck": true,
     "noEmit": false
   },
-  "include": ["src/utils/errors.ts", "src/types/monitor.ts"]
+  "include": [
+    "src/utils/errors.ts",
+    "src/utils/appControls.ts",
+    "src/utils/stableOrder.ts",
+    "src/types/monitor.ts"
+  ]
 }

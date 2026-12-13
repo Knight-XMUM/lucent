@@ -66,49 +66,82 @@ fn refresh_tray_health(app: &AppHandle, state: &AppState, snap_opt: Option<&Moni
     tray::update_tray_state(app, level, &tooltip);
 }
 
+/// Run blocking command work (full process-table refresh + signals, `docker` CLI calls,
+/// fsync'd state files) on Tokio's blocking pool. Synchronous `#[tauri::command]`s execute
+/// on the main (UI) thread, so a slow Docker daemon would otherwise freeze the whole window
+/// exactly when the user presses an emergency pause.
+async fn run_blocking<T, F>(state: &Arc<AppState>, work: F) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> Result<T, AppError> + Send + 'static,
+{
+    let app_state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || work(&app_state))
+        .await
+        .map_err(|err| {
+            AppError::internal(
+                "后台任务意外中断。",
+                "Background task was interrupted unexpectedly.",
+                err.to_string(),
+            )
+        })?
+}
+
 #[tauri::command]
 fn get_monitor_snapshot(state: State<'_, Arc<AppState>>) -> MonitorSnapshot {
     state.snapshot()
 }
 
 #[tauri::command]
-fn upsert_provider(
+async fn upsert_provider(
     state: State<'_, Arc<AppState>>,
     input: UpsertProviderInput,
 ) -> Result<MonitorSnapshot, AppError> {
-    state
-        .providers
-        .upsert(input)
-        .map_err(|err| AppError::from_provider_error(&err))?;
-    Ok(state.broadcast_now())
+    run_blocking(state.inner(), move |state| {
+        state
+            .providers
+            .upsert(input)
+            .map_err(|err| AppError::from_provider_error(&err))?;
+        Ok(state.broadcast_now())
+    })
+    .await
 }
 
 #[tauri::command]
-fn delete_provider(state: State<'_, Arc<AppState>>, slug: String) -> MonitorSnapshot {
-    state.providers.delete(&slug);
-    state.broadcast_now()
+async fn delete_provider(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<MonitorSnapshot, AppError> {
+    run_blocking(state.inner(), move |state| {
+        state.providers.delete(&slug);
+        Ok(state.broadcast_now())
+    })
+    .await
 }
 
 #[tauri::command]
-fn set_default_provider(state: State<'_, Arc<AppState>>, slug: String) -> MonitorSnapshot {
-    state.providers.set_default(&slug);
-    state.broadcast_now()
+async fn set_default_provider(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<MonitorSnapshot, AppError> {
+    run_blocking(state.inner(), move |state| {
+        state.providers.set_default(&slug);
+        Ok(state.broadcast_now())
+    })
+    .await
 }
 
 #[tauri::command]
-fn set_process_stopped(
+async fn set_process_stopped(
     state: State<'_, Arc<AppState>>,
     pid: u32,
     stopped: bool,
 ) -> Result<MonitorSnapshot, AppError> {
-    state
-        .os_probe
-        .set_process_stopped(pid, stopped)
-        .map_err(|err| AppError::from_proc_error(stopped, &err))?;
-    if !stopped {
-        state.clear_auto_frozen_for_pid(pid);
-    }
-    Ok(state.broadcast_now())
+    run_blocking(state.inner(), move |state| {
+        state.set_process_stopped_by_user(pid, stopped)?;
+        Ok(state.broadcast_now())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -118,11 +151,11 @@ fn clear_traffic_records(state: State<'_, Arc<AppState>>) -> MonitorSnapshot {
 }
 
 #[tauri::command]
-fn control_chain_hop(
+async fn control_chain_hop(
     state: State<'_, Arc<AppState>>,
     action: ChainHopAction,
 ) -> Result<MonitorSnapshot, AppError> {
-    state.control_chain_hop(action)
+    run_blocking(state.inner(), move |state| state.control_chain_hop(action)).await
 }
 
 #[tauri::command]
@@ -211,14 +244,17 @@ fn get_latest_audit_report(state: State<'_, Arc<AppState>>) -> Option<AuditRepor
 }
 
 #[tauri::command]
-fn dismiss_audit_finding(
+async fn dismiss_audit_finding(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     finding_id: String,
-) -> Option<AuditReport> {
-    let updated = state.audit.dismiss_finding(&finding_id);
+) -> Result<Option<AuditReport>, AppError> {
+    let updated = run_blocking(state.inner(), move |state| {
+        Ok(state.audit.dismiss_finding(&finding_id))
+    })
+    .await?;
     refresh_tray_health(&app, state.inner(), None);
-    updated
+    Ok(updated)
 }
 
 async fn wait_for_termination_signal() {

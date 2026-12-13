@@ -746,6 +746,7 @@ export const App: React.FC = () => {
             <AppOverviewGrid
               listenAddr={snapshot.listenAddr}
               appGroups={snapshot.appGroups}
+              processes={snapshot.processes}
               recentTraffic={snapshot.recentTraffic}
               providers={snapshot.providers}
               busyActionKey={busyActionKey}

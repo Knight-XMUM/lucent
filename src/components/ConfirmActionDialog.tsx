@@ -1,4 +1,5 @@
-import React, { useEffect, useId, useRef } from "react";
+import React, { useId, useRef } from "react";
+import { useModalFocus } from "../hooks/useModalFocus";
 import type { Locale } from "../utils/i18n";
 
 export interface ConfirmActionDetail {
@@ -41,22 +42,15 @@ export const ConfirmActionDialog: React.FC<ConfirmActionDialogProps> = ({
   const titleId = useId();
   const descId = useId();
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-
-    cancelBtnRef.current?.focus();
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) {
-        e.preventDefault();
-        onCancel();
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, busy, onCancel]);
+  useModalFocus({
+    open,
+    containerRef: dialogRef,
+    initialFocusRef: cancelBtnRef,
+    onEscape: onCancel,
+    escapeDisabled: busy,
+  });
 
   if (!open) return null;
 
@@ -72,6 +66,7 @@ export const ConfirmActionDialog: React.FC<ConfirmActionDialogProps> = ({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

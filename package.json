@@ -1,12 +1,12 @@
 {
   "name": "lucent",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "tsc -p tsconfig.test.json && node --test tests/errors.test.mjs",
+    "test": "tsc -p tsconfig.test.json && node --test tests/errors.test.mjs tests/appControls.test.mjs tests/stableOrder.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

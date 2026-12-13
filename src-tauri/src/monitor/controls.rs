@@ -2,10 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use sysinfo::{ProcessesToUpdate, System};
 
+#[cfg(test)]
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static SELF_START_TIME: OnceLock<u64> = OnceLock::new();
 
@@ -16,6 +18,18 @@ pub fn current_process_start_time() -> u64 {
         sys.refresh_processes(ProcessesToUpdate::Some(&[self_pid]));
         sys.process(self_pid).map(|p| p.start_time()).unwrap_or(0)
     })
+}
+
+/// Whether a persisted WAL was written by *this* Lucent process.
+/// A matching PID alone is not enough: after a reboot the OS may hand a new Lucent the same
+/// PID as the crashed one, so the recorded `owner_start_time` must match too (legacy records
+/// without a start time, or an unknown current start time, fall back to the PID check).
+fn wal_owned_by_current_process(wal: &PersistedControls) -> bool {
+    if wal.owner_pid != std::process::id() {
+        return false;
+    }
+    let current_start = current_process_start_time();
+    wal.owner_start_time == 0 || current_start == 0 || wal.owner_start_time == current_start
 }
 
 /// Verify whether `pid` (optionally matching `expected_start_time`) is still alive in the OS.
@@ -58,7 +72,7 @@ impl SingleInstanceLock {
 
     pub fn acquire(path: PathBuf) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
+            crate::monitor::secure_fs::ensure_private_dir(parent)
                 .map_err(|e| format!("Failed to create lock directory {}: {}", parent.display(), e))?;
         }
 
@@ -272,7 +286,7 @@ impl ControlJournal {
         }
         let raw = fs::read_to_string(path).ok()?;
         let parsed: PersistedControls = serde_json::from_str(&raw).ok()?;
-        if parsed.owner_pid == std::process::id() || parsed.is_empty() {
+        if parsed.is_empty() || wal_owned_by_current_process(&parsed) {
             return None;
         }
         if is_process_still_alive(parsed.owner_pid, parsed.owner_start_time) {
@@ -380,57 +394,9 @@ impl ControlJournal {
 }
 
 fn atomic_write_json_0600(path: &Path, state: &PersistedControls) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-
     let json = serde_json::to_vec_pretty(state)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("active_controls.json");
-    let tmp_path = parent.join(format!(
-        ".{}.tmp.{}.{}",
-        base_name,
-        std::process::id(),
-        seq
-    ));
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-        }
-
-        #[cfg(windows)]
-        {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-            }
-        }
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
+    crate::monitor::secure_fs::atomic_write_0600(path, &json)
 }
 
 #[cfg(test)]
@@ -623,6 +589,48 @@ mod tests {
             .expect("emergency WAL read should accept current process WAL");
         assert_eq!(owned.owner_pid, std::process::id());
         assert_eq!(owned.stopped_processes.len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_stale_wal_with_reused_pid_but_different_start_time_is_recovered() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lucent-wal-pid-reuse-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let wal_path = tmp_dir.join("active_controls.json");
+        let journal = ControlJournal::with_path(Some(wal_path.clone()));
+
+        let current_start = current_process_start_time();
+        assert!(current_start > 0, "test requires a known self start_time");
+
+        // A WAL from a previous boot whose crashed owner had the same PID as us.
+        let previous_boot_wal = PersistedControls {
+            owner_pid: std::process::id(),
+            owner_start_time: current_start.saturating_sub(86_400),
+            stopped_processes: Vec::new(),
+            paused_containers: vec![PausedContainerRecord {
+                container_id: "abc123def456".to_string(),
+                auto_frozen: false,
+                paused_at_ms: 1,
+            }],
+            disconnected_networks: Vec::new(),
+        };
+        atomic_write_json_0600(&wal_path, &previous_boot_wal).unwrap();
+        let recovered = journal
+            .load_stale_for_recovery()
+            .expect("same PID with a different start_time is a stale WAL from a dead owner");
+        assert_eq!(recovered.paused_containers.len(), 1);
+
+        // A WAL genuinely written by this process must never be treated as stale.
+        let own_wal = PersistedControls {
+            owner_start_time: current_start,
+            ..previous_boot_wal
+        };
+        atomic_write_json_0600(&wal_path, &own_wal).unwrap();
+        assert!(journal.load_stale_for_recovery().is_none());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

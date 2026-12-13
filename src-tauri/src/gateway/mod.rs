@@ -10,7 +10,7 @@ use crate::monitor::providers::{extract_host_from_url, is_self_loop_url, Provide
 use crate::monitor::{
     has_secret_flag, inspect_payload_all, now_ms, ApiTrafficRecord, AppGroupNode,
     AutoFrozenTarget, BurstTracker, ChainHopAction, ChainHopActionKind, ConnectionEdge,
-    EndpointNode, HopKind, MonitorSnapshot, NetworkInterfaceStat, PeerRouteInfo,
+    EndpointNode, HopKind, MonitorSnapshot, NetworkInterfaceStat, PeerRouteInfo, PipelineBlock,
     PlatformCapabilities, ProcessNode, ProtocolKind, SelfMetrics, TrafficStore, TransportVia,
     UpsertProviderInput, DEFAULT_AUTO_RESUME_SECS, LISTEN_ADDR,
 };
@@ -259,6 +259,9 @@ pub struct AppState {
     window_wake: Notify,
     monitor_shutdown: AtomicBool,
     shutdown_once: AtomicBool,
+    /// Serializes state-changing control actions with each other and with `shutdown()`
+    /// (see [`AppState::begin_control`]).
+    control_lock: Mutex<()>,
 }
 
 impl Default for AppState {
@@ -356,6 +359,7 @@ impl AppState {
             window_wake: Notify::new(),
             monitor_shutdown: AtomicBool::new(false),
             shutdown_once: AtomicBool::new(false),
+            control_lock: Mutex::new(()),
         }
     }
 
@@ -498,9 +502,43 @@ impl AppState {
         }
     }
 
+    /// Serialize a state-changing control action (manual or burst auto-freeze) with every other
+    /// one and with `shutdown()`. Sync Tauri commands used to run on the main thread, which
+    /// serialized them implicitly; on the blocking pool a freeze still in flight when the user
+    /// quits could otherwise land after the restore pass and outlive Lucent. Once shutdown has
+    /// begun, new freeze/pause/block actions (`enable = true`) are refused; resumes still run.
+    /// Hold the guard only around the OS/Docker work, never across `broadcast_now()`.
+    fn begin_control(&self, enable: bool) -> Result<std::sync::MutexGuard<'_, ()>, AppError> {
+        let guard = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if enable && self.is_shutting_down() {
+            return Err(AppError::shutting_down());
+        }
+        Ok(guard)
+    }
+
+    /// Freeze or resume one process on behalf of the user (Tauri command and HTTP admin).
+    pub fn set_process_stopped_by_user(&self, pid: u32, stopped: bool) -> Result<(), AppError> {
+        let _control = self.begin_control(stopped)?;
+        self.os_probe
+            .set_process_stopped(pid, stopped)
+            .map_err(|err| AppError::from_proc_error(stopped, &err))?;
+        if !stopped {
+            self.clear_auto_frozen_for_pid(pid);
+        }
+        Ok(())
+    }
+
     /// Execute a single-hop or whole-pipeline control action (`processStop`, `dockerPause`, `dockerNetDisconnect`,
     /// `routerBlockTarget`, `blockWholePipeline`).
     pub fn control_chain_hop(&self, action: ChainHopAction) -> Result<MonitorSnapshot, AppError> {
+        {
+            let _control = self.begin_control(action.enable)?;
+            self.apply_chain_hop_action(action)?;
+        }
+        Ok(self.broadcast_now())
+    }
+
+    fn apply_chain_hop_action(&self, action: ChainHopAction) -> Result<(), AppError> {
         match action.kind {
             ChainHopActionKind::ProcessStop => {
                 let raw = action
@@ -582,12 +620,30 @@ impl AppState {
                     return Err(AppError::pipeline_not_found(&action.target_id));
                 };
 
-                // Priority order:
+                // Blocking picks ONE control hop, in priority order:
                 // 1. DockerContainer (container_id.is_some())
                 // 2. LocalRouter / RemoteEndpoint with explicit actual router_target (NEVER guess default_provider)
                 // 3. LocalRelay (pid.is_some())
                 // 4. HostProcess (pid.is_some())
-                if let Some(cid) = block.hops.iter().find_map(|h| {
+                // Restoring undoes every control that is actually active on the block instead.
+                if !action.enable {
+                    let group_id = action
+                        .app_group_id
+                        .clone()
+                        .unwrap_or_else(|| block.app_group_id.clone());
+                    let block_res = self.restore_pipeline_block(&block);
+                    // Also undo the group's burst auto-freeze itself (its PID need not be a hop
+                    // of this block, and the UI may have acted on a snapshot taken just before
+                    // the freeze), and clear the countdown exactly when that target is no
+                    // longer frozen — even if another control on the block failed.
+                    let auto_res = self.resume_auto_frozen_target(&group_id);
+                    if auto_res.is_ok() {
+                        if let Ok(mut b) = self.burst_tracker.write() {
+                            b.clear_auto_frozen(&group_id);
+                        }
+                    }
+                    block_res.and(auto_res)?;
+                } else if let Some(cid) = block.hops.iter().find_map(|h| {
                     if h.kind == HopKind::DockerContainer {
                         h.container_id.as_deref()
                     } else {
@@ -646,20 +702,145 @@ impl AppState {
                 } else {
                     return Err(AppError::pipeline_no_controllable_hop(&block.id));
                 }
+            }
+        }
 
-                if !action.enable {
-                    if let Some(ref gid) = action.app_group_id {
-                        if let Ok(mut b) = self.burst_tracker.write() {
-                            b.clear_auto_frozen(gid);
-                        }
-                    } else if let Ok(mut b) = self.burst_tracker.write() {
-                        b.clear_auto_frozen(&block.app_group_id);
+        Ok(())
+    }
+
+    /// SIGCONT a PID that Lucent froze ("already running" counts as success) and clear the
+    /// auto-resume countdown of the PID's own group, which can differ from the app being
+    /// restored (e.g. a shared relay process).
+    fn resume_lucent_frozen_pid(&self, pid: u32) -> Result<(), AppError> {
+        match self.os_probe.set_process_stopped(pid, false) {
+            Ok(()) | Err(ProcControlError::NotStopped { .. }) => {
+                self.clear_auto_frozen_for_pid(pid);
+                Ok(())
+            }
+            Err(err) => Err(AppError::from_proc_error(false, &err)),
+        }
+    }
+
+    /// Undo the burst auto-freeze registered for `group_id` while it is still in effect.
+    fn resume_auto_frozen_target(&self, group_id: &str) -> Result<(), AppError> {
+        let target = self
+            .burst_tracker
+            .read()
+            .ok()
+            .and_then(|b| b.auto_frozen_target(group_id));
+        match target {
+            Some(AutoFrozenTarget::Process(pid)) if self.os_probe.is_stopped_by_lucent(pid) => {
+                self.resume_lucent_frozen_pid(pid)
+            }
+            Some(AutoFrozenTarget::Container(cid)) if !cid.is_empty() => {
+                let still_paused = self
+                    .docker_probe
+                    .paused_set()
+                    .iter()
+                    .any(|p| {
+                        !p.is_empty() && (p.starts_with(cid.as_str()) || cid.starts_with(p.as_str()))
+                    });
+                if still_paused {
+                    self.docker_probe.pause_container(&cid, false).map_err(|err| {
+                        AppError::from_docker_error("恢复容器", "unpause container", &err)
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Undo every control currently active on `block`. A pipeline reads as blocked when ANY hop
+    /// is paused — including a SIGSTOPped host process from a manual pause or a burst
+    /// auto-freeze — so undoing only the hop the blocking path would pick (e.g. a router target
+    /// that was never blocked) used to leave the process frozen while still reporting success.
+    /// Every control is attempted; the first failure is returned after the others ran.
+    fn restore_pipeline_block(&self, block: &PipelineBlock) -> Result<(), AppError> {
+        fn keep_first(slot: &mut Option<AppError>, res: Result<(), AppError>) {
+            if let Err(err) = res {
+                slot.get_or_insert(err);
+            }
+        }
+
+        let mut first_err: Option<AppError> = None;
+        let mut seen_containers: HashSet<&str> = HashSet::new();
+        let mut seen_targets: HashSet<String> = HashSet::new();
+        let mut seen_pids: HashSet<u32> = HashSet::new();
+
+        for hop in &block.hops {
+            match hop.kind {
+                HopKind::DockerContainer => {
+                    let Some(cid) = hop.container_id.as_deref() else {
+                        continue;
+                    };
+                    if !seen_containers.insert(cid) {
+                        continue;
+                    }
+                    if hop.blocked_or_paused {
+                        keep_first(
+                            &mut first_err,
+                            self.docker_probe.pause_container(cid, false).map_err(|err| {
+                                AppError::from_docker_error("恢复容器", "unpause container", &err)
+                            }),
+                        );
+                    }
+                    if hop.network_disconnected {
+                        keep_first(
+                            &mut first_err,
+                            self.docker_probe
+                                .set_network_disconnected(cid, false)
+                                .map_err(|err| {
+                                    AppError::from_docker_error(
+                                        "恢复容器网络",
+                                        "reconnect container network",
+                                        &err,
+                                    )
+                                }),
+                        );
+                    }
+                }
+                HopKind::LocalRouter | HopKind::RemoteEndpoint => {
+                    let Some(target) = hop
+                        .router_target
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let key = target.to_lowercase();
+                    let is_blocked = self
+                        .blocked_targets
+                        .read()
+                        .map(|g| g.contains(&key))
+                        .unwrap_or(false);
+                    if seen_targets.insert(key) && is_blocked {
+                        self.set_target_blocked(target, false);
+                    }
+                }
+                HopKind::LocalRelay | HopKind::HostProcess => {
+                    let Some(pid) = hop.pid else {
+                        continue;
+                    };
+                    if !seen_pids.insert(pid) {
+                        continue;
+                    }
+                    // Only undo Lucent's own freezes: `blocked_or_paused` is also true for a
+                    // process stopped outside Lucent (Ctrl+Z, a debugger), which must stay
+                    // stopped. (Relay hops never report `blocked_or_paused` at all.)
+                    if self.os_probe.is_stopped_by_lucent(pid) {
+                        keep_first(&mut first_err, self.resume_lucent_frozen_pid(pid));
                     }
                 }
             }
         }
 
-        Ok(self.broadcast_now())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub fn actual_listen_addr(&self) -> String {
@@ -990,6 +1171,7 @@ impl AppState {
             .unwrap_or_default();
 
         for (gid, target) in due_resumes {
+            let _control = self.begin_control(false).ok();
             match target {
                 AutoFrozenTarget::Process(pid) => {
                     if let Err(err) = self.os_probe.set_process_stopped(pid, false) {
@@ -1100,6 +1282,15 @@ impl AppState {
         let mut frozen_failed: Vec<String> = unfreezable_groups;
 
         for (gid, target) in freeze_candidates {
+            // Serialized like user actions, so an auto-freeze can never land after shutdown's
+            // restore pass (it is refused once shutdown has begun).
+            let _control = match self.begin_control(true) {
+                Ok(guard) => guard,
+                Err(_) => {
+                    frozen_failed.push(gid);
+                    continue;
+                }
+            };
             let res: Result<(), String> = match &target {
                 AutoFrozenTarget::Process(pid) => self
                     .os_probe
@@ -1192,7 +1383,13 @@ impl AppState {
         }
         self.monitor_shutdown.store(true, Ordering::Relaxed);
         self.window_wake.notify_one();
-        self.restore_all_controls();
+        {
+            // Wait for a control action that is still in flight (e.g. a slow `docker pause`) so
+            // its effect is recorded before the restore pass; actions that start later see the
+            // flag above and refuse to freeze anything.
+            let _controls = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.restore_all_controls();
+        }
         self.net_rates.stop();
     }
 }
@@ -1638,24 +1835,37 @@ async fn monitor_set_default_provider(
     Json(state.broadcast_now())
 }
 
+/// Run blocking admin work (process-table refresh + signals, `docker` CLI, fsync'd files)
+/// off the async workers that also stream proxied model responses.
+async fn admin_blocking<T, F>(state: &Arc<AppState>, work: F) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> Result<T, AppError> + Send + 'static,
+{
+    let state_clone = Arc::clone(state);
+    tokio::task::spawn_blocking(move || work(&state_clone))
+        .await
+        .map_err(|err| {
+            AppError::internal(
+                "后台任务意外中断。",
+                "Background task was interrupted unexpectedly.",
+                err.to_string(),
+            )
+        })?
+}
+
 async fn monitor_stop_process(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<StopProcessPayload>,
 ) -> Response {
-    match state
-        .os_probe
-        .set_process_stopped(payload.pid, payload.stopped)
-    {
-        Ok(()) => {
-            if !payload.stopped {
-                state.clear_auto_frozen_for_pid(payload.pid);
-            }
-            Json(state.broadcast_now()).into_response()
-        }
-        Err(err) => admin_error_response(
-            StatusCode::BAD_REQUEST,
-            AppError::from_proc_error(payload.stopped, &err),
-        ),
+    let res = admin_blocking(&state, move |state| {
+        state.set_process_stopped_by_user(payload.pid, payload.stopped)?;
+        Ok(state.broadcast_now())
+    })
+    .await;
+    match res {
+        Ok(snap) => Json(snap).into_response(),
+        Err(err) => admin_error_response(StatusCode::BAD_REQUEST, err),
     }
 }
 
@@ -1668,7 +1878,7 @@ async fn monitor_control_chain_hop(
     State(state): State<Arc<AppState>>,
     Json(action): Json<ChainHopAction>,
 ) -> Response {
-    match state.control_chain_hop(action) {
+    match admin_blocking(&state, move |state| state.control_chain_hop(action)).await {
         Ok(snap) => Json(snap).into_response(),
         Err(err) => admin_error_response(StatusCode::BAD_REQUEST, err),
     }
@@ -1743,8 +1953,15 @@ async fn monitor_audit_latest(
 async fn monitor_audit_dismiss(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DismissAuditPayload>,
-) -> Json<Option<AuditReport>> {
-    Json(state.audit.dismiss_finding(&payload.finding_id))
+) -> Response {
+    match admin_blocking(&state, move |state| {
+        Ok(state.audit.dismiss_finding(&payload.finding_id))
+    })
+    .await
+    {
+        Ok(updated) => Json(updated).into_response(),
+        Err(err) => admin_error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
 }
 
 // ---------------- Transparent Pass-Through Proxy Handlers ----------------
@@ -2382,6 +2599,7 @@ mod tests {
             routed_conn_count: 0,
             direct_conn_count: conns,
             stopped,
+            stopped_by_lucent: stopped,
             tx_bytes_per_sec: tx,
             rx_bytes_per_sec: 0,
             total_tx_bytes: total_tx,
@@ -2484,6 +2702,182 @@ mod tests {
             .expect("block whole pipeline should block actual router_target");
         assert!(snap.blocked_targets.contains(&"openrouter".to_string()));
         assert!(!snap.blocked_targets.contains(&"anthropic".to_string()));
+    }
+
+    /// `[HostProcess pid] -> [LocalRouter router_target=openrouter]` for the restore tests.
+    fn routed_group_for_restore_test(pid: u32, host_paused: bool) -> AppGroupNode {
+        let hop = |id: &str, kind: HopKind, pid: Option<u32>, paused: bool, target: Option<&str>| ChainHop {
+            id: id.to_string(),
+            kind,
+            label: id.to_string(),
+            detail: String::new(),
+            pid,
+            container_id: None,
+            container_network: None,
+            listen_port: None,
+            tx_bytes_per_sec: 0,
+            rx_bytes_per_sec: 0,
+            blocked_or_paused: paused,
+            network_disconnected: false,
+            probe_env_hint: None,
+            router_target: target.map(str::to_string),
+        };
+        AppGroupNode {
+            id: "app:claude".to_string(),
+            name: "Claude".to_string(),
+            pids: vec![pid],
+            primary_via: TransportVia::Router,
+            primary_target: "OpenRouter".to_string(),
+            extra_target_count: 0,
+            active_conn_count: 1,
+            routed_req_count: 1,
+            tx_bytes_per_sec: 0,
+            rx_bytes_per_sec: 0,
+            total_tx_bytes: 0,
+            total_rx_bytes: 0,
+            cpu_usage_pct: 0.0,
+            memory_mb: 0.0,
+            any_stopped: host_paused,
+            is_docker_stack: false,
+            chain_summary: vec!["Router :3425".to_string()],
+            has_chained_block: true,
+            pipeline_blocks: vec![PipelineBlock {
+                id: "pipe:restore".to_string(),
+                app_group_id: "app:claude".to_string(),
+                summary_chain: vec!["Router :3425".to_string()],
+                has_docker_hop: false,
+                hop_count: 2,
+                final_target: "OpenRouter".to_string(),
+                active_conn_count: 1,
+                blocked: true,
+                hops: vec![
+                    hop(&format!("pid:{pid}"), HopKind::HostProcess, Some(pid), host_paused, None),
+                    hop("router:3425", HopKind::LocalRouter, None, !host_paused, Some("openrouter")),
+                ],
+            }],
+            burst_tx_bytes_10s: 0,
+            burst_alert: false,
+            auto_resume_remaining_secs: None,
+        }
+    }
+
+    fn restore_action() -> ChainHopAction {
+        ChainHopAction {
+            kind: ChainHopActionKind::BlockWholePipeline,
+            target_id: "pipe:restore".to_string(),
+            app_group_id: Some("app:claude".to_string()),
+            enable: false,
+        }
+    }
+
+    #[test]
+    fn test_control_actions_refuse_to_freeze_after_shutdown_but_still_resume() {
+        let state = AppState::for_test();
+        state.set_target_blocked("openrouter", true);
+        state.shutdown();
+
+        let block = |enable| ChainHopAction {
+            kind: ChainHopActionKind::RouterBlockTarget,
+            target_id: "anthropic".to_string(),
+            app_group_id: None,
+            enable,
+        };
+        let err = state
+            .control_chain_hop(block(true))
+            .expect_err("a new block must be refused once shutdown began");
+        assert_eq!(&*err.code, "APP_SHUTTING_DOWN");
+        assert!(!state.blocked_targets_list().contains(&"anthropic".to_string()));
+
+        let err = state
+            .set_process_stopped_by_user(99_999_999, true)
+            .expect_err("a new freeze must be refused once shutdown began");
+        assert_eq!(&*err.code, "APP_SHUTTING_DOWN");
+
+        // Undoing a control is still allowed while shutting down.
+        let unblock = ChainHopAction {
+            target_id: "openrouter".to_string(),
+            ..block(false)
+        };
+        let snap = state
+            .control_chain_hop(unblock)
+            .expect("unblocking stays allowed during shutdown");
+        assert!(!snap.blocked_targets.contains(&"openrouter".to_string()));
+    }
+
+    #[test]
+    fn test_restore_pipeline_unblocks_router_target() {
+        let state = AppState::for_test();
+        state.set_target_blocked("openrouter", true);
+        state.inject_cached_os_for_test(vec![routed_group_for_restore_test(4321, false)], vec![]);
+
+        let snap = state
+            .control_chain_hop(restore_action())
+            .expect("restoring a router-blocked pipeline should succeed");
+        assert!(!snap.blocked_targets.contains(&"openrouter".to_string()));
+    }
+
+    // Far above any real PID on macOS (99_999) and Linux (2^22): resuming it touches no real
+    // process (a Lucent record for a vanished PID is simply dropped).
+    const MISSING_PID: u32 = 99_999_999;
+
+    #[test]
+    fn test_restore_pipeline_resumes_lucent_frozen_host_hop_instead_of_noop_router_unblock() {
+        let state = AppState::for_test();
+        state.os_probe.mark_stopped_by_lucent_for_test(MISSING_PID);
+        state.inject_cached_os_for_test(
+            vec![routed_group_for_restore_test(MISSING_PID, true)],
+            vec![],
+        );
+
+        // Before the fix the restore only "unblocked" the never-blocked router target, so the
+        // frozen host process was never resumed. Now its Lucent record is consumed.
+        state
+            .control_chain_hop(restore_action())
+            .expect("restore of a Lucent-frozen host hop should succeed");
+        assert!(!state.os_probe.is_stopped_by_lucent(MISSING_PID));
+    }
+
+    #[test]
+    fn test_restore_pipeline_leaves_processes_stopped_outside_lucent_alone() {
+        let state = AppState::for_test();
+        // The hop reads as paused (e.g. Ctrl+Z) but Lucent never froze it: no SIGCONT may be
+        // attempted (it would fail with NotFound for this PID and turn the restore into an error).
+        state.inject_cached_os_for_test(
+            vec![routed_group_for_restore_test(MISSING_PID, true)],
+            vec![],
+        );
+        state
+            .control_chain_hop(restore_action())
+            .expect("nothing Lucent-controlled to undo");
+    }
+
+    #[test]
+    fn test_restore_pipeline_also_resumes_the_groups_auto_frozen_target() {
+        let state = AppState::for_test();
+        let frozen_helper = MISSING_PID - 1;
+        state.os_probe.mark_stopped_by_lucent_for_test(frozen_helper);
+        {
+            let mut tracker = state.burst_tracker.write().unwrap();
+            tracker.register_auto_frozen_target(
+                "app:claude",
+                AutoFrozenTarget::Process(frozen_helper),
+                Instant::now(),
+            );
+            assert!(tracker.auto_frozen_target("app:claude").is_some());
+        }
+        // The auto-frozen helper is not a hop of the restored pipeline.
+        state.inject_cached_os_for_test(vec![routed_group_for_restore_test(4321, false)], vec![]);
+
+        state
+            .control_chain_hop(restore_action())
+            .expect("restore should succeed");
+        assert!(!state.os_probe.is_stopped_by_lucent(frozen_helper));
+        assert!(state
+            .burst_tracker
+            .read()
+            .unwrap()
+            .auto_frozen_target("app:claude")
+            .is_none());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use super::{
-    stable_finding_id, AuditFinding, AuditFindingCategory, AuditSeverity, AuditSourceKind,
+    legacy_finding_id, stable_finding_id, AuditFinding, AuditFindingCategory, AuditSeverity,
+    AuditSourceKind,
 };
 use crate::monitor::now_ms;
 use regex::Regex;
@@ -88,10 +89,40 @@ static RE_DATABASE_URL_CREDS: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid database url regex")
 });
 
-/// Strictly masks a detected secret token:
-/// - tokens >= 12 chars: first 4 chars + `****` + last 4 chars
-/// - tokens < 12 chars: `****`
+/// Masks a detected *typed* token (AWS / OpenAI / GitHub / Slack / ... keys whose first
+/// characters are a public, well-known prefix). Never reveals more than 25% of the token:
+/// - `< 16` chars: `****`
+/// - `16..32` chars: first 4 chars + `****` (e.g. `AKIA****`)
+/// - `>= 32` chars: first 4 chars + `****` + last 4 chars
 pub fn mask_secret(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() < 16 {
+        return "****".to_string();
+    }
+    let prefix: String = chars[..4].iter().collect();
+    if chars.len() < 32 {
+        return format!("{}****", prefix);
+    }
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{}****{}", prefix, suffix)
+}
+
+/// Masks a *generic* secret value (e.g. `PRIVATE_KEY=<value>` from a `.env` dump) that has
+/// no public prefix: only the last 4 chars of long (`>= 32` chars) values are ever shown,
+/// enough to tell which credential needs rotating without exposing its contents.
+pub fn mask_generic_secret(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() < 32 {
+        return "****".to_string();
+    }
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("****{}", suffix)
+}
+
+/// `mask_secret` as shipped in v0.6.0 (first 4 + `****` + last 4 for `>= 12` chars). Only used
+/// to recompute pre-upgrade finding IDs so existing dismissals survive the stricter masking;
+/// its output is never shown or persisted.
+fn legacy_mask_secret(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
     if chars.len() < 12 {
         return "****".to_string();
@@ -99,6 +130,53 @@ pub fn mask_secret(raw: &str) -> String {
     let prefix: String = chars[..4].iter().collect();
     let suffix: String = chars[chars.len() - 4..].iter().collect();
     format!("{}****{}", prefix, suffix)
+}
+
+/// What a session finding shows, plus identity inputs that must never be shown or persisted.
+struct FindingPreview<'a> {
+    /// Masked text shown to the user and hashed into the finding ID.
+    masked: String,
+    /// Raw matched value: only used in memory to tell distinct secrets on one line apart.
+    raw: &'a str,
+    /// The preview v0.6.0 produced for the same match (dismissal migration).
+    legacy: String,
+}
+
+impl<'a> FindingPreview<'a> {
+    /// Typed token whose first characters are a public prefix.
+    fn typed(raw: &'a str) -> Self {
+        Self {
+            masked: mask_secret(raw),
+            raw,
+            legacy: legacy_mask_secret(raw),
+        }
+    }
+
+    /// `KEY=<value>` assignment of a generic secret.
+    fn env_assignment(key: &str, raw: &'a str) -> Self {
+        Self {
+            masked: format!("{}={}", key, mask_generic_secret(raw)),
+            raw,
+            legacy: format!("{}={}", key, legacy_mask_secret(raw)),
+        }
+    }
+
+    /// Preview whose format did not change since v0.6.0.
+    fn unchanged(masked: String, raw: &'a str) -> Self {
+        Self {
+            legacy: masked.clone(),
+            masked,
+            raw,
+        }
+    }
+}
+
+/// In-memory-only fingerprint of a raw secret for same-line dedup; never stored or shown.
+fn raw_fingerprint(raw: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn is_placeholder_value(val: &str) -> bool {
@@ -477,7 +555,7 @@ const RULE_DATABASE_URL: SecretRuleMeta = SecretRuleMeta {
 #[allow(clippy::too_many_arguments)]
 fn push_finding(
     meta: &SecretRuleMeta,
-    masked_preview: String,
+    preview: FindingPreview<'_>,
     context_hint: &str,
     source_kind: AuditSourceKind,
     file_path: &str,
@@ -486,16 +564,51 @@ fn push_finding(
     seen_line_ids: &mut HashSet<String>,
     out_findings: &mut Vec<AuditFinding>,
 ) {
-    let id = stable_finding_id(
+    let base_id = stable_finding_id(
         source_kind,
         file_path,
         line_number,
         meta.rule_id,
-        &masked_preview,
+        &preview.masked,
     );
-    if !seen_line_ids.insert(id.clone()) {
+    // The same secret often appears several times in one record (e.g. a tool result echoed in
+    // two fields): report it once.
+    if !seen_line_ids.insert(format!("{}\u{0}{:016x}", base_id, raw_fingerprint(preview.raw))) {
         return;
     }
+    // Distinct secrets can share a masked preview (every AWS access key ID masks to
+    // `AKIA****`); give each further one its own occurrence suffix instead of dropping it.
+    let mut occurrence = 1usize;
+    while !seen_line_ids.insert(format!("{}#{}", base_id, occurrence)) {
+        occurrence += 1;
+    }
+    let (id, legacy_id) = if occurrence == 1 {
+        let legacy_id = legacy_finding_id(
+            source_kind,
+            file_path,
+            line_number,
+            meta.rule_id,
+            &preview.masked,
+            &preview.legacy,
+        );
+        (base_id, legacy_id)
+    } else {
+        let id = stable_finding_id(
+            source_kind,
+            file_path,
+            line_number,
+            meta.rule_id,
+            &format!("{}#{}", preview.masked, occurrence),
+        );
+        // v0.6.0 told these apart by their (then wider) previews. When the preview format did
+        // not change, that "legacy" ID would be the first occurrence's current ID, so dismissing
+        // the first secret would silently dismiss this different one too.
+        let legacy_id = (preview.legacy != preview.masked).then(|| {
+            stable_finding_id(source_kind, file_path, line_number, meta.rule_id, &preview.legacy)
+        });
+        (id, legacy_id)
+    };
+    let masked_preview = preview.masked;
     out_findings.push(AuditFinding {
         id,
         source_kind,
@@ -512,6 +625,7 @@ fn push_finding(
         remediation_en: meta.remediation_en.to_string(),
         detected_at_ms,
         dismissed: false,
+        legacy_id,
     });
 }
 
@@ -542,7 +656,7 @@ fn scan_text_segment(
                 covered_spans.push((m.start(), m.end()));
                 push_finding(
                     &RULE_AWS_ACCESS_KEY,
-                    mask_secret(raw),
+                    FindingPreview::typed(raw),
                     context_hint,
                     source_kind,
                     file_path,
@@ -563,7 +677,7 @@ fn scan_text_segment(
                 covered_spans.push((m.start(), m.end()));
                 push_finding(
                     &RULE_AWS_SECRET_KEY,
-                    mask_secret(raw),
+                    FindingPreview::typed(raw),
                     context_hint,
                     source_kind,
                     file_path,
@@ -584,7 +698,7 @@ fn scan_text_segment(
                 covered_spans.push((m.start(), m.end()));
                 push_finding(
                     &RULE_ANTHROPIC_KEY,
-                    mask_secret(raw),
+                    FindingPreview::typed(raw),
                     context_hint,
                     source_kind,
                     file_path,
@@ -608,7 +722,7 @@ fn scan_text_segment(
                 covered_spans.push((m.start(), m.end()));
                 push_finding(
                     &RULE_OPENAI_KEY,
-                    mask_secret(raw),
+                    FindingPreview::typed(raw),
                     context_hint,
                     source_kind,
                     file_path,
@@ -629,7 +743,7 @@ fn scan_text_segment(
                 covered_spans.push((m.start(), m.end()));
                 push_finding(
                     &RULE_GITHUB_TOKEN,
-                    mask_secret(raw),
+                    FindingPreview::typed(raw),
                     context_hint,
                     source_kind,
                     file_path,
@@ -650,7 +764,7 @@ fn scan_text_segment(
                 covered_spans.push((m.start(), m.end()));
                 push_finding(
                     &RULE_SLACK_TOKEN,
-                    mask_secret(raw),
+                    FindingPreview::typed(raw),
                     context_hint,
                     source_kind,
                     file_path,
@@ -671,7 +785,7 @@ fn scan_text_segment(
                 covered_spans.push((m.start(), m.end()));
                 push_finding(
                     &RULE_STRIPE_KEY,
-                    mask_secret(raw),
+                    FindingPreview::typed(raw),
                     context_hint,
                     source_kind,
                     file_path,
@@ -692,7 +806,7 @@ fn scan_text_segment(
                 covered_spans.push((m.start(), m.end()));
                 push_finding(
                     &RULE_GOOGLE_KEY,
-                    mask_secret(raw),
+                    FindingPreview::typed(raw),
                     context_hint,
                     source_kind,
                     file_path,
@@ -711,7 +825,7 @@ fn scan_text_segment(
             covered_spans.push((m.start(), m.end()));
             push_finding(
                 &RULE_PEM_KEY,
-                m.as_str().to_string(),
+                FindingPreview::unchanged(m.as_str().to_string(), m.as_str()),
                 context_hint,
                 source_kind,
                 file_path,
@@ -733,7 +847,7 @@ fn scan_text_segment(
                 let masked_preview = format!("{}={}://****", k.as_str(), scheme);
                 push_finding(
                     &RULE_DATABASE_URL,
-                    masked_preview,
+                    FindingPreview::unchanged(masked_preview, raw_val),
                     context_hint,
                     source_kind,
                     file_path,
@@ -753,10 +867,9 @@ fn scan_text_segment(
             if !is_placeholder_value(raw_val)
                 && !overlaps_any((v.start(), v.end()), &covered_spans)
             {
-                let masked_preview = format!("{}={}", k.as_str(), mask_secret(raw_val));
                 push_finding(
                     &RULE_ENV_ASSIGN,
-                    masked_preview,
+                    FindingPreview::env_assignment(k.as_str(), raw_val),
                     context_hint,
                     source_kind,
                     file_path,

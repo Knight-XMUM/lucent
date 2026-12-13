@@ -1,5 +1,6 @@
 use super::{
-    stable_finding_id, AuditFinding, AuditFindingCategory, AuditSeverity, AuditSourceKind,
+    legacy_finding_id, stable_finding_id, AuditFinding, AuditFindingCategory, AuditSeverity,
+    AuditSourceKind,
 };
 use crate::monitor::now_ms;
 use regex::Regex;
@@ -683,15 +684,85 @@ fn is_temp_or_downloads_path(raw: &str) -> bool {
         || lower.contains("/appdata/local/temp/")
 }
 
+/// Preview-safe URL: `scheme://host[:port]/path` with userinfo, query and fragment dropped
+/// and credential-like path segments replaced by `****` (hosted MCP endpoints often embed
+/// the API key in the path, e.g. `/api/mcp/s/<token>/mcp`).
 fn sanitize_url_for_preview(parsed: &Url) -> String {
+    url_preview(parsed, true)
+}
+
+/// The v0.6.0 preview (full path, no token masking). Only used to recompute pre-upgrade
+/// finding IDs so existing dismissals survive; never shown or persisted.
+fn legacy_url_preview(parsed: &Url) -> String {
+    url_preview(parsed, false)
+}
+
+fn url_preview(parsed: &Url, mask_path_tokens: bool) -> String {
     let host = parsed.host_str().unwrap_or("unknown");
+    let path = if mask_path_tokens {
+        mask_secret_like_path_segments(parsed.path())
+    } else {
+        parsed.path().to_string()
+    };
     match parsed.port() {
-        Some(port) => format!("{}://{}:{}{}", parsed.scheme(), host, port, parsed.path()),
-        None => format!("{}://{}{}", parsed.scheme(), host, parsed.path()),
+        Some(port) => format!("{}://{}:{}{}", parsed.scheme(), host, port, path),
+        None => format!("{}://{}{}", parsed.scheme(), host, path),
     }
 }
 
+fn mask_secret_like_path_segments(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            if looks_like_secret_path_segment(segment) {
+                "****"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// A path segment is treated as a credential when it is a UUID, or when one of its unbroken
+/// alphanumeric runs (split on `-`, `_`, `.`, `~`) is long (>= 24 chars: API keys, signed
+/// tokens) or mid-length (>= 12 chars) and mixes letters with digits. Splitting into runs keeps
+/// ordinary package / repo names readable (`context7-mcp`, `mcp-server-sequential-thinking`,
+/// `pkg-1.2.3.tgz`), and route names (`mcp`, `sse`, `v1`, `servers`) never match.
+fn looks_like_secret_path_segment(segment: &str) -> bool {
+    if is_uuid_like(segment) {
+        return true;
+    }
+    segment
+        .split(|c: char| matches!(c, '-' | '_' | '.' | '~'))
+        .any(|run| {
+            let len = run.chars().count();
+            if len >= 24 {
+                return true;
+            }
+            len >= 12
+                && run.chars().any(|c| c.is_ascii_digit())
+                && run.chars().any(|c| c.is_ascii_alphabetic())
+        })
+}
+
+fn is_uuid_like(segment: &str) -> bool {
+    let groups: Vec<&str> = segment.split('-').collect();
+    groups.len() == 5
+        && groups.iter().zip([8usize, 4, 4, 4, 12]).all(|(group, len)| {
+            group.len() == len && group.chars().all(|c| c.is_ascii_hexdigit())
+        })
+}
+
 fn sanitize_package_spec_for_preview(spec: &str) -> String {
+    package_spec_preview(spec, true)
+}
+
+/// The v0.6.0 package preview (see [`legacy_url_preview`]).
+fn legacy_package_spec_preview(spec: &str) -> String {
+    package_spec_preview(spec, false)
+}
+
+fn package_spec_preview(spec: &str, mask_path_tokens: bool) -> String {
     let trimmed = spec.trim();
     if trimmed.contains("://") {
         let (prefix, url_part) = if let Some(rest) = trimmed.strip_prefix("git+") {
@@ -700,7 +771,7 @@ fn sanitize_package_spec_for_preview(spec: &str) -> String {
             ("", trimmed)
         };
         if let Ok(parsed) = Url::parse(url_part) {
-            return format!("{}{}", prefix, sanitize_url_for_preview(&parsed));
+            return format!("{}{}", prefix, url_preview(&parsed, mask_path_tokens));
         }
         return "<redacted-url-package>".to_string();
     }
@@ -803,6 +874,7 @@ fn audit_server_entry(
     let packages = extract_runner_packages(&effective_cmd, effective_args);
     for pkg in &packages {
         let safe_spec = sanitize_package_spec_for_preview(&pkg.spec);
+        let legacy_spec = legacy_package_spec_preview(&pkg.spec);
         let pinned = match pkg.runner {
             PackageRunner::Npm => is_pinned_npm_spec(&pkg.spec),
             PackageRunner::Uvx => is_pinned_uvx_spec(&pkg.spec),
@@ -811,6 +883,14 @@ fn audit_server_entry(
             let preview = format!("{} {} (unpinned)", pkg.runner_label, safe_spec);
             let rule_id = "mcp.unpinned_version";
             let id = stable_finding_id(source_kind, file_path, line_number, rule_id, &preview);
+            let legacy_id = legacy_finding_id(
+                source_kind,
+                file_path,
+                line_number,
+                rule_id,
+                &preview,
+                &format!("{} {} (unpinned)", pkg.runner_label, legacy_spec),
+            );
             out_findings.push(AuditFinding {
                 id,
                 source_kind,
@@ -827,6 +907,7 @@ fn audit_server_entry(
                 remediation_en: "Pin the package to an exact semantic version (e.g., @1.2.3 or ==1.2.3) to prevent supply-chain drift.".to_string(),
                 detected_at_ms,
                 dismissed: false,
+                legacy_id,
             });
         }
 
@@ -834,6 +915,14 @@ fn audit_server_entry(
             let preview = format!("{} {}", pkg.runner_label, safe_spec);
             let rule_id = "mcp.unknown_source.package";
             let id = stable_finding_id(source_kind, file_path, line_number, rule_id, &preview);
+            let legacy_id = legacy_finding_id(
+                source_kind,
+                file_path,
+                line_number,
+                rule_id,
+                &preview,
+                &format!("{} {}", pkg.runner_label, legacy_spec),
+            );
             out_findings.push(AuditFinding {
                 id,
                 source_kind,
@@ -850,6 +939,7 @@ fn audit_server_entry(
                 remediation_en: "Verify the package publisher and source repository; prefer official scopes and pinned versions.".to_string(),
                 detected_at_ms,
                 dismissed: false,
+                legacy_id,
             });
         }
     }
@@ -880,6 +970,7 @@ fn audit_server_entry(
             remediation_en: "Replace inline shell/eval execution with a dedicated binary and explicit static arguments.".to_string(),
             detected_at_ms,
             dismissed: false,
+            legacy_id: None,
         });
     }
 
@@ -905,6 +996,7 @@ fn audit_server_entry(
                 remediation_en: "Restrict filesystem mounts to a specific project subdirectory instead of / or $HOME.".to_string(),
                 detected_at_ms,
                 dismissed: false,
+                legacy_id: None,
             });
             break;
         }
@@ -934,6 +1026,7 @@ fn audit_server_entry(
                 remediation_en: "Remove unsafe flags such as --allow-all or --unsafe and enforce least-privilege settings.".to_string(),
                 detected_at_ms,
                 dismissed: false,
+                legacy_id: None,
             });
             break;
         }
@@ -968,6 +1061,7 @@ fn audit_server_entry(
             remediation_en: "Install trusted MCP binaries in a controlled location; do not run scripts from /tmp or Downloads.".to_string(),
             detected_at_ms,
             dismissed: false,
+            legacy_id: None,
         });
     }
 }
@@ -1001,6 +1095,14 @@ fn inspect_remote_url(
     };
     let rule_id = "mcp.unknown_source.remote_url";
     let id = stable_finding_id(source_kind, file_path, line_number, rule_id, &safe_preview);
+    let legacy_id = legacy_finding_id(
+        source_kind,
+        file_path,
+        line_number,
+        rule_id,
+        &safe_preview,
+        &legacy_url_preview(&parsed),
+    );
     out_findings.push(AuditFinding {
         id,
         source_kind,
@@ -1017,5 +1119,51 @@ fn inspect_remote_url(
         remediation_en: "Verify ownership and TLS security of this remote MCP endpoint, or remove it if untrusted.".to_string(),
         detected_at_ms,
         dismissed: false,
+        legacy_id,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_segment_heuristic_masks_tokens_but_not_package_names() {
+        for secret in [
+            "Zap1SecretPathToken0123456789",
+            "3f2b8c1e-9a4d-4e7b-b1c2-7d9e0f6a5b4c",
+            "sk-ak-abcdefghijklmnopqrstuvwxyz123456",
+            "a1B2c3D4e5F6g7",
+            "team-1234567890-AbCdEfGhIjKlMnOpQrStUvWxYz",
+            "eyJhbGciOiJIUzI1NiJ9_abc",
+        ] {
+            assert!(looks_like_secret_path_segment(secret), "should mask {secret}");
+        }
+        for readable in [
+            "context7-mcp",
+            "mcp-server-sequential-thinking",
+            "streamable-http-transport",
+            "pkg-1.2.3.tgz",
+            "tool-server-2024",
+            "v1beta2",
+            "mcp",
+            "@upstash",
+            "",
+        ] {
+            assert!(!looks_like_secret_path_segment(readable), "should keep {readable}");
+        }
+    }
+
+    #[test]
+    fn legacy_previews_reproduce_the_unmasked_v060_format() {
+        let parsed = Url::parse("https://x.example:8443/api/mcp/s/Zap1SecretPathToken0123456789/mcp?k=v").unwrap();
+        assert_eq!(sanitize_url_for_preview(&parsed), "https://x.example:8443/api/mcp/s/****/mcp");
+        assert_eq!(
+            legacy_url_preview(&parsed),
+            "https://x.example:8443/api/mcp/s/Zap1SecretPathToken0123456789/mcp"
+        );
+        let spec = "git+https://github.com/upstash/context7-mcp";
+        assert_eq!(sanitize_package_spec_for_preview(spec), spec);
+        assert_eq!(legacy_package_spec_preview(spec), spec);
+    }
 }

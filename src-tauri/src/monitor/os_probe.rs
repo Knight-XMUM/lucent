@@ -657,6 +657,7 @@ impl OsProbe {
                     routed_conn_count: routed,
                     direct_conn_count: direct,
                     stopped: info.is_stopped_os || is_tracked_stopped,
+                    stopped_by_lucent: is_tracked_stopped,
                     tx_bytes_per_sec: rate.tx_bytes_per_sec,
                     rx_bytes_per_sec: rate.rx_bytes_per_sec,
                     total_tx_bytes: rate.total_tx_bytes,
@@ -835,6 +836,32 @@ impl OsProbe {
     /// Freeze a validated, tracked OS PID via SIGSTOP as an automatic burst-fuse action (`auto_frozen = true` in WAL).
     pub fn set_process_stopped_auto(&self, pid: u32) -> Result<(), ProcControlError> {
         self.set_process_stopped_inner(pid, true, true)
+    }
+
+    /// Whether Lucent itself froze `pid` (manual pause or burst auto-freeze) and still tracks it,
+    /// as opposed to a process that is merely stopped at the OS level (e.g. Ctrl+Z in a terminal).
+    pub fn is_stopped_by_lucent(&self, pid: u32) -> bool {
+        self.stopped_pids
+            .read()
+            .map(|g| g.contains_key(&pid))
+            .unwrap_or(false)
+    }
+
+    /// Record `pid` as frozen by Lucent without signalling anything (tests only).
+    #[cfg(test)]
+    pub fn mark_stopped_by_lucent_for_test(&self, pid: u32) {
+        if let Ok(mut guard) = self.stopped_pids.write() {
+            guard.insert(
+                pid,
+                StoppedProcessRecord {
+                    pid,
+                    start_time: 1,
+                    name: "test".to_string(),
+                    auto_frozen: false,
+                    frozen_at_ms: 0,
+                },
+            );
+        }
     }
 
     fn inspect_live_process_with_parents(

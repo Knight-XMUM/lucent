@@ -9,6 +9,7 @@ pub mod libproc_probe;
 pub mod net_rates;
 pub mod os_probe;
 pub mod providers;
+pub mod secure_fs;
 
 use regex::bytes::Regex as BytesRegex;
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,10 @@ pub struct ProcessNode {
     pub routed_conn_count: usize,
     pub direct_conn_count: usize,
     pub stopped: bool,
+    /// Frozen by Lucent itself (manual pause or burst auto-freeze), as opposed to merely stopped
+    /// at the OS level (e.g. Ctrl+Z in a terminal). App-level "Resume" only targets these.
+    #[serde(default)]
+    pub stopped_by_lucent: bool,
     pub tx_bytes_per_sec: u64,
     pub rx_bytes_per_sec: u64,
     pub total_tx_bytes: u64,
@@ -416,6 +421,14 @@ impl BurstTracker {
     pub fn clear_auto_frozen(&mut self, group_id: &str) {
         self.auto_frozen_groups.remove(group_id);
         self.auto_frozen_deadlines.remove(group_id);
+    }
+
+    /// The process or container a burst auto-freeze stopped for `group_id` while its
+    /// auto-resume countdown is pending.
+    pub fn auto_frozen_target(&self, group_id: &str) -> Option<AutoFrozenTarget> {
+        self.auto_frozen_deadlines
+            .get(group_id)
+            .map(|(target, _)| target.clone())
     }
 
     /// Record a 1-second TX byte delta for `group_id` at `now`.

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 use url::{Host, Url};
 
@@ -30,6 +30,9 @@ pub struct ProviderRegistry {
     providers: RwLock<Vec<RoutingProvider>>,
     listen_addr: RwLock<String>,
     store_path: Option<PathBuf>,
+    /// Serializes disk writes; each write re-reads the newest in-memory list under this lock,
+    /// so concurrent upserts/deletes can never leave an older snapshot on disk.
+    persist_lock: Mutex<()>,
 }
 
 impl Default for ProviderRegistry {
@@ -59,6 +62,7 @@ impl ProviderRegistry {
             providers: RwLock::new(list),
             listen_addr: RwLock::new(initial_listen),
             store_path,
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -204,7 +208,7 @@ impl ProviderRegistry {
         let snapshot = guard.clone();
         drop(guard);
 
-        self.persist(&snapshot);
+        self.persist();
         Ok(snapshot)
     }
 
@@ -217,7 +221,7 @@ impl ProviderRegistry {
         } else {
             Vec::new()
         };
-        self.persist(&snapshot);
+        self.persist();
         snapshot
     }
 
@@ -235,38 +239,42 @@ impl ProviderRegistry {
         } else {
             Vec::new()
         };
-        self.persist(&snapshot);
+        self.persist();
         snapshot
     }
 
-    fn persist(&self, list: &[RoutingProvider]) {
+    /// Atomically persist the current provider list to `providers.json` (`0600`).
+    /// Failures are logged (the in-memory registry stays authoritative for this session).
+    fn persist(&self) {
         let Some(ref path) = self.store_path else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let persisted: Vec<PersistedProvider> = list
-            .iter()
-            .map(|p| PersistedProvider {
-                slug: p.slug.clone(),
-                name: p.name.clone(),
-                protocol: p.protocol,
-                upstream_url: p.upstream_url.clone(),
-                is_default: p.is_default,
-                enabled: p.enabled,
-                block_on_secret: p.block_on_secret,
-            })
-            .collect();
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let persisted: Vec<PersistedProvider> = match self.providers.read() {
+            Ok(guard) => guard
+                .iter()
+                .map(|p| PersistedProvider {
+                    slug: p.slug.clone(),
+                    name: p.name.clone(),
+                    protocol: p.protocol,
+                    upstream_url: p.upstream_url.clone(),
+                    is_default: p.is_default,
+                    enabled: p.enabled,
+                    block_on_secret: p.block_on_secret,
+                })
+                .collect(),
+            Err(_) => return,
+        };
 
-        if let Ok(json) = serde_json::to_string_pretty(&persisted) {
-            if fs::write(path, json).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-                }
-            }
+        let result = serde_json::to_vec_pretty(&persisted)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            .and_then(|json| crate::monitor::secure_fs::atomic_write_0600(path, &json));
+        if let Err(err) = result {
+            tracing::warn!(
+                "Failed to persist provider registry to {}: {}",
+                path.display(),
+                err
+            );
         }
     }
 }

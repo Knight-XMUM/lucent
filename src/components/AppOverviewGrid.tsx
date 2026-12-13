@@ -3,8 +3,16 @@ import type {
   ApiTrafficRecord,
   AppGroupNode,
   ChainHopAction,
+  ProcessNode,
   RoutingProvider,
 } from "../types/monitor";
+import { useStableOrder } from "../hooks/useStableOrder";
+import {
+  hasLucentControl,
+  isAppActionBusy,
+  resolveRestoreActions,
+  selectFreezePid,
+} from "../utils/appControls";
 import type { Locale } from "../utils/i18n";
 import {
   ConfirmActionDialog,
@@ -18,6 +26,7 @@ import {
 interface AppOverviewGridProps {
   listenAddr: string;
   appGroups: AppGroupNode[];
+  processes: ProcessNode[];
   recentTraffic: ApiTrafficRecord[];
   providers: RoutingProvider[];
   busyActionKey: string | null;
@@ -50,6 +59,9 @@ function formatMem(mb: number): string {
   return `${Math.round(mb)} MB`;
 }
 
+const appGroupKey = (app: AppGroupNode): string => app.id;
+const hasBurstAlert = (app: AppGroupNode): boolean => app.burstAlert;
+
 function formatMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
@@ -57,6 +69,7 @@ function formatMb(bytes: number): string {
 export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
   listenAddr,
   appGroups,
+  processes,
   recentTraffic,
   providers,
   busyActionKey,
@@ -70,6 +83,13 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(
     null
   );
+  // Stable card positions (burst alerts pinned on top) instead of the backend's
+  // per-second throughput ranking, so cards never move under the cursor.
+  const orderedAppGroups = useStableOrder(
+    appGroups,
+    appGroupKey,
+    hasBurstAlert
+  );
 
   const defaultProvider =
     providers.find((p) => p.isDefault) ?? providers[0] ?? null;
@@ -78,6 +98,12 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
     pendingConfirm !== null &&
     busyActionKey ===
       `${pendingConfirm.action.kind}:${pendingConfirm.action.targetId}`;
+
+  const runActionsSequentially = async (actions: ChainHopAction[]) => {
+    for (const action of actions) {
+      await onControlHop(action);
+    }
+  };
 
   const handleConfirmExecute = async () => {
     if (!pendingConfirm) return;
@@ -151,7 +177,7 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
         </div>
       ) : (
         <div className="flex flex-col gap-2.5">
-          {appGroups.map((app) => {
+          {orderedAppGroups.map((app) => {
             const isActive = app.txBytesPerSec > 0 || app.rxBytesPerSec > 0;
             const isRouter = app.primaryVia === "router";
             const hasAutoResumeCountdown =
@@ -166,75 +192,21 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                 : "#CBD5E1";
 
             const primaryBlock = app.pipelineBlocks[0] ?? null;
+            // "Resume" only when Lucent holds something to undo; a process merely stopped
+            // outside Lucent (Ctrl+Z) must not hide the emergency "Freeze" during a burst.
             const pipelineBlocked =
-              primaryBlock?.blocked || app.anyStopped;
+              hasLucentControl(app, processes) || hasAutoResumeCountdown;
             const primaryBlockActionSupported = primaryBlock
               ? processFreezeSupported ||
                 pipelineCanBlockWithoutProcessFreeze(primaryBlock)
               : processFreezeSupported;
-            const blockActionKey = primaryBlock
-              ? `blockWholePipeline:${primaryBlock.id}`
-              : app.pids[0] !== undefined
-                ? `processStop:${app.pids[0]}`
-                : "";
-            const isBlockBusy =
-              blockActionKey !== "" && busyActionKey === blockActionKey;
+            const isBlockBusy = isAppActionBusy(app, busyActionKey);
 
             const executeImmediateRestore = (e: React.MouseEvent) => {
               e.stopPropagation();
-              if (primaryBlock?.blocked) {
-                void onControlHop({
-                  kind: "blockWholePipeline",
-                  targetId: primaryBlock.id,
-                  appGroupId: app.id,
-                  enable: false,
-                });
-                return;
-              }
-              const pausedDockerHop = app.pipelineBlocks
-                .flatMap((b) => b.hops)
-                .find(
-                  (h) =>
-                    h.kind === "dockerContainer" &&
-                    h.blockedOrPaused &&
-                    h.containerId
-                );
-              if (pausedDockerHop?.containerId) {
-                void onControlHop({
-                  kind: "dockerPause",
-                  targetId: pausedDockerHop.containerId,
-                  appGroupId: app.id,
-                  enable: false,
-                });
-                return;
-              }
-              const stoppedProcHop = app.pipelineBlocks
-                .flatMap((b) => b.hops)
-                .find((h) => h.blockedOrPaused && h.pid !== null);
-              if (stoppedProcHop?.pid !== undefined && stoppedProcHop.pid !== null) {
-                void onControlHop({
-                  kind: "processStop",
-                  targetId: String(stoppedProcHop.pid),
-                  appGroupId: app.id,
-                  enable: false,
-                });
-                return;
-              }
-              if (app.pids[0] !== undefined) {
-                void onControlHop({
-                  kind: "processStop",
-                  targetId: String(app.pids[0]),
-                  appGroupId: app.id,
-                  enable: false,
-                });
-              } else if (primaryBlock) {
-                void onControlHop({
-                  kind: "blockWholePipeline",
-                  targetId: primaryBlock.id,
-                  appGroupId: app.id,
-                  enable: false,
-                });
-              }
+              void runActionsSequentially(
+                resolveRestoreActions(app, processes)
+              );
             };
 
             const handleQuickFreezeOrBlock = (e: React.MouseEvent) => {
@@ -267,19 +239,30 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                     enable: true,
                   },
                 });
-              } else if (app.pids[0] !== undefined) {
+              } else {
+                const freezePid = selectFreezePid(app, processes);
+                if (freezePid === null) return;
+                const freezeProc = processes.find((p) => p.pid === freezePid);
                 setPendingConfirm({
                   title: isEn
                     ? `Pause ${app.name} process?`
                     : `确认冻结 ${app.name} 进程？`,
                   description: isEn
-                    ? "Pauses process execution and outbound network transfers until you click Resume."
-                    : "将暂停该进程的执行与网络传输，直到您点击恢复。",
+                    ? "Pauses the app's top uploading process and its outbound network transfers until you click Resume."
+                    : "将暂停该应用当前上传最多的进程及其网络传输，直到您点击恢复。",
                   details: [
                     { label: isEn ? "App" : "应用名称", value: app.name },
+                    ...(freezeProc
+                      ? [
+                          {
+                            label: isEn ? "Process" : "进程名称",
+                            value: freezeProc.name,
+                          },
+                        ]
+                      : []),
                     {
                       label: "PID",
-                      value: String(app.pids[0]),
+                      value: String(freezePid),
                       mono: true,
                     },
                   ],
@@ -290,7 +273,7 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                   tone: "danger",
                   action: {
                     kind: "processStop",
-                    targetId: String(app.pids[0]),
+                    targetId: String(freezePid),
                     appGroupId: app.id,
                     enable: true,
                   },
@@ -342,6 +325,9 @@ export const AppOverviewGrid: React.FC<AppOverviewGridProps> = ({
                 tabIndex={0}
                 onClick={() => onSelectApp(app.id)}
                 onKeyDown={(e) => {
+                  // Keys pressed on the card's own buttons (Freeze / Resume / Block)
+                  // must activate those buttons, not drill into the card.
+                  if (e.target !== e.currentTarget) return;
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
                     onSelectApp(app.id);

@@ -5,11 +5,10 @@ use crate::monitor::now_ms;
 use mcp_audit::{audit_mcp_configs, McpAuditTargets};
 use serde::{Deserialize, Serialize};
 use session_scan::{scan_sessions, SessionScanRoots};
-use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
 pub const DEFAULT_LOOKBACK_DAYS: u32 = 30;
@@ -73,6 +72,10 @@ pub struct AuditFinding {
     pub remediation_en: String,
     pub detected_at_ms: u64,
     pub dismissed: bool,
+    /// The ID this finding had under the v0.6.0 masking, when that differs from `id`. Used once
+    /// per scan to carry existing dismissals over to the new ID; never serialized or persisted.
+    #[serde(skip)]
+    pub legacy_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +99,28 @@ pub struct AuditReport {
     pub duration_ms: u64,
     pub summary: AuditSummary,
     pub findings: Vec<AuditFinding>,
+    /// Masking scheme the previews were produced with. Reports persisted by older versions
+    /// (field missing → 0) can hold weaker previews and are discarded on load.
+    #[serde(default)]
+    pub mask_version: u32,
+}
+
+/// Current preview masking scheme (v0.6.0 reports carry no version). Bump whenever masking
+/// changes so stale persisted previews are dropped instead of shown.
+pub const AUDIT_MASK_VERSION: u32 = 2;
+
+/// ID a finding had under an older preview, or `None` when the preview did not change.
+pub(crate) fn legacy_finding_id(
+    source_kind: AuditSourceKind,
+    file_path: &str,
+    line_number: usize,
+    rule_id: &str,
+    masked_preview: &str,
+    legacy_preview: &str,
+) -> Option<String> {
+    (legacy_preview != masked_preview).then(|| {
+        stable_finding_id(source_kind, file_path, line_number, rule_id, legacy_preview)
+    })
 }
 
 /// Computes a deterministic, cross-platform finding ID from
@@ -222,6 +247,9 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 pub struct AuditManager {
     latest: RwLock<Option<AuditReport>>,
     dismissed_ids: RwLock<HashSet<String>>,
+    /// Serializes disk writes so the persisted files always reflect the newest in-memory
+    /// state even when an audit and a dismissal (Tauri IPC + HTTP admin) finish concurrently.
+    persist_lock: Mutex<()>,
     storage_dir: Option<PathBuf>,
     custom_session_roots: Option<SessionScanRoots>,
     custom_mcp_targets: Option<McpAuditTargets>,
@@ -268,9 +296,19 @@ impl AuditManager {
             .and_then(|d| load_dismissed(&d.join(DISMISSED_FILE_NAME)))
             .unwrap_or_default();
 
-        let mut latest = storage_dir
-            .as_deref()
-            .and_then(|d| load_report(&d.join(LAST_REPORT_FILE_NAME)));
+        let mut latest = storage_dir.as_deref().and_then(|d| {
+            let path = d.join(LAST_REPORT_FILE_NAME);
+            let report = load_report(&path)?;
+            if report.mask_version < AUDIT_MASK_VERSION {
+                // Written by an older version whose previews were masked less strictly (e.g.
+                // full MCP URL path tokens). Drop it so the UI runs a fresh scan instead.
+                if let Err(err) = fs::remove_file(&path) {
+                    tracing::warn!("Failed to remove stale ~/.lucent/{}: {}", LAST_REPORT_FILE_NAME, err);
+                }
+                return None;
+            }
+            Some(report)
+        });
 
         if let Some(ref mut report) = latest {
             apply_dismissals_and_recompute(report, &dismissed);
@@ -279,6 +317,7 @@ impl AuditManager {
         Self {
             latest: RwLock::new(latest),
             dismissed_ids: RwLock::new(dismissed),
+            persist_lock: Mutex::new(()),
             storage_dir,
             custom_session_roots,
             custom_mcp_targets,
@@ -317,18 +356,30 @@ impl AuditManager {
         let session_res = scan_sessions(&session_roots, lookback_days);
         let mcp_res = audit_mcp_configs(&mcp_targets);
 
-        let dismissed_snapshot = self
-            .dismissed_ids
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
-        let mut dedup_ids: HashSet<String> = HashSet::new();
+        // A repeated ID is the same issue reported twice (e.g. one MCP URL that is both the `url`
+        // and an `mcp-remote` argument) — unless masking made two different values look alike,
+        // which their differing pre-masking (legacy) IDs reveal. Keep those apart.
+        let mut seen_variants: HashMap<String, Vec<Option<String>>> = HashMap::new();
         let mut findings = Vec::with_capacity(session_res.findings.len() + mcp_res.findings.len());
-        for finding in session_res.findings.into_iter().chain(mcp_res.findings) {
-            if dedup_ids.insert(finding.id.clone()) {
-                findings.push(finding);
+        for mut finding in session_res.findings.into_iter().chain(mcp_res.findings) {
+            let variants = seen_variants.entry(finding.id.clone()).or_default();
+            let duplicate = variants.contains(&finding.legacy_id)
+                || (finding.legacy_id.is_none() && !variants.is_empty());
+            if duplicate {
+                continue;
             }
+            variants.push(finding.legacy_id.clone());
+            let occurrence = variants.len();
+            if occurrence > 1 {
+                finding.id = stable_finding_id(
+                    finding.source_kind,
+                    &finding.file_path,
+                    finding.line_number,
+                    &finding.rule_id,
+                    &format!("{}#{}", finding.masked_preview, occurrence),
+                );
+            }
+            findings.push(finding);
         }
 
         let mut report = AuditReport {
@@ -341,16 +392,59 @@ impl AuditManager {
                 ..AuditSummary::default()
             },
             findings,
+            mask_version: AUDIT_MASK_VERSION,
         };
 
-        apply_dismissals_and_recompute(&mut report, &dismissed_snapshot);
-
-        if let Ok(mut guard) = self.latest.write() {
-            *guard = Some(report.clone());
+        // Apply dismissals under the `latest` write lock with the *current* dismissed set, so a
+        // dismissal that lands while the scan was running is not lost. Lock order whenever both
+        // are held: `latest` before `dismissed_ids`.
+        let adopted_legacy = {
+            let mut latest = self.latest.write().unwrap_or_else(|e| e.into_inner());
+            let adopted = self.adopt_legacy_dismissals(&report);
+            apply_dismissals_and_recompute(&mut report, &self.current_dismissed_ids());
+            *latest = Some(report.clone());
+            adopted
+        };
+        if adopted_legacy {
+            self.persist_dismissed();
         }
-        self.persist_report(&report);
+        self.persist_report();
 
         report
+    }
+
+    fn current_dismissed_ids(&self) -> HashSet<String> {
+        self.dismissed_ids
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Carry dismissals recorded under v0.6.0 finding IDs over to the current IDs: stricter
+    /// masking changed the previews those IDs are hashed from, which would otherwise bring every
+    /// such dismissed finding (and its high-severity notification) back after an upgrade.
+    /// Returns whether the dismissed set changed.
+    fn adopt_legacy_dismissals(&self, report: &AuditReport) -> bool {
+        let Ok(mut dismissed) = self.dismissed_ids.write() else {
+            return false;
+        };
+        let current_ids: HashSet<&str> = report.findings.iter().map(|f| f.id.as_str()).collect();
+        let mut changed = false;
+        for finding in &report.findings {
+            let Some(legacy_id) = finding.legacy_id.as_deref() else {
+                continue;
+            };
+            // A legacy ID that is also the current ID of another live finding is ambiguous:
+            // that dismissal belongs to the other finding, never to this one.
+            if current_ids.contains(legacy_id) {
+                continue;
+            }
+            if dismissed.contains(legacy_id) && !dismissed.contains(&finding.id) {
+                dismissed.insert(finding.id.clone());
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn latest_report(&self) -> Option<AuditReport> {
@@ -363,17 +457,21 @@ impl AuditManager {
             return self.latest_report();
         }
 
-        let dismissed_snapshot = if let Ok(mut guard) = self.dismissed_ids.write() {
-            guard.insert(id.to_string());
-            guard.clone()
-        } else {
-            return self.latest_report();
-        };
-        self.persist_dismissed(&dismissed_snapshot);
+        match self.dismissed_ids.write() {
+            Ok(mut guard) => {
+                guard.insert(id.to_string());
+            }
+            Err(_) => return self.latest_report(),
+        }
+        self.persist_dismissed();
 
+        // Re-read the dismissed set under the `latest` write lock instead of reusing a snapshot
+        // taken before the (fsync'd) persist: dismissals are no longer serialized on the main
+        // thread, and a slower call applying an older snapshot could resurrect a finding that
+        // another call had just dismissed.
         let updated = if let Ok(mut guard) = self.latest.write() {
             if let Some(ref mut report) = *guard {
-                apply_dismissals_and_recompute(report, &dismissed_snapshot);
+                apply_dismissals_and_recompute(report, &self.current_dismissed_ids());
                 Some(report.clone())
             } else {
                 None
@@ -382,31 +480,57 @@ impl AuditManager {
             None
         };
 
-        if let Some(ref report) = updated {
-            self.persist_report(report);
+        if updated.is_some() {
+            self.persist_report();
         }
 
         updated
     }
 
-    fn persist_dismissed(&self, ids: &HashSet<String>) {
+    /// Persist the *current* dismissed-ID set (read under the persist lock, so a slower
+    /// writer can never overwrite a newer set with a stale snapshot).
+    fn persist_dismissed(&self) {
         let Some(ref dir) = self.storage_dir else {
             return;
         };
-        let mut sorted: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sorted: Vec<String> = self
+            .dismissed_ids
+            .read()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
         sorted.sort_unstable();
-        if let Ok(json) = serde_json::to_string_pretty(&sorted) {
-            let _ = write_secure_file(&dir.join(DISMISSED_FILE_NAME), &json);
+        match serde_json::to_string_pretty(&sorted) {
+            Ok(json) => log_persist_error(
+                write_secure_file(&dir.join(DISMISSED_FILE_NAME), &json),
+                DISMISSED_FILE_NAME,
+            ),
+            Err(err) => tracing::warn!("Failed to serialize dismissed audit findings: {}", err),
         }
     }
 
-    fn persist_report(&self, report: &AuditReport) {
+    /// Persist the *current* latest report (masked previews and metadata only).
+    fn persist_report(&self) {
         let Some(ref dir) = self.storage_dir else {
             return;
         };
-        if let Ok(json) = serde_json::to_string_pretty(report) {
-            let _ = write_secure_file(&dir.join(LAST_REPORT_FILE_NAME), &json);
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(report) = self.latest_report() else {
+            return;
+        };
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => log_persist_error(
+                write_secure_file(&dir.join(LAST_REPORT_FILE_NAME), &json),
+                LAST_REPORT_FILE_NAME,
+            ),
+            Err(err) => tracing::warn!("Failed to serialize audit report: {}", err),
         }
+    }
+}
+
+fn log_persist_error(result: std::io::Result<()>, file_name: &str) {
+    if let Err(err) = result {
+        tracing::warn!("Failed to persist ~/.lucent/{}: {}", file_name, err);
     }
 }
 
@@ -479,37 +603,9 @@ fn load_report(path: &Path) -> Option<AuditReport> {
     serde_json::from_str::<AuditReport>(&raw).ok()
 }
 
+/// Atomic `0600` write (temp file + fsync + rename) shared with the controls WAL and providers.
 fn write_secure_file(path: &Path, contents: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(contents.as_bytes())?;
-        file.flush()?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
-        file.write_all(contents.as_bytes())?;
-        file.flush()?;
-    }
-
-    Ok(())
+    crate::monitor::secure_fs::atomic_write_0600(path, contents.as_bytes())
 }
 
 #[cfg(test)]
@@ -579,10 +675,15 @@ mod tests {
                 remediation_en: "rem_en".to_string(),
                 detected_at_ms: 1700000000001,
                 dismissed: false,
+                legacy_id: Some("af_000000000000000000000000".to_string()),
             }],
+            mask_version: AUDIT_MASK_VERSION,
         };
 
         let val = serde_json::to_value(&report).expect("serialize AuditReport");
+        assert_eq!(val["maskVersion"], AUDIT_MASK_VERSION);
+        // Legacy IDs only bridge dismissals inside the process; they never reach IPC or disk.
+        assert!(val["findings"][0].get("legacyId").is_none());
         assert!(val.get("scannedAtMs").is_some());
         assert!(val.get("lookbackDays").is_some());
         assert!(val.get("durationMs").is_some());
@@ -628,11 +729,450 @@ mod tests {
     fn mask_secret_enforces_length_bounds() {
         assert_eq!(mask_secret("short"), "****");
         assert_eq!(mask_secret("12345678901"), "****");
-        assert_eq!(mask_secret("123456789012"), "1234****9012");
+        // Short tokens never reveal 8 of 12 characters any more.
+        assert_eq!(mask_secret("123456789012"), "****");
+        assert_eq!(mask_secret("123456789012345"), "****");
+        // Mid-length typed tokens only keep their public prefix.
+        assert_eq!(mask_secret("AKIAIOSFODNN7EXAMPLE"), "AKIA****");
         assert_eq!(
             mask_secret("sk-proj-abcdefghijklmnopqrstuvwxyz"),
             "sk-p****wxyz"
         );
+    }
+
+    #[test]
+    fn mask_generic_secret_never_reveals_prefix_and_at_most_four_trailing_chars() {
+        use crate::monitor::audit::session_scan::mask_generic_secret;
+
+        for len in 8..32 {
+            let value: String = "Tr0ub4dor&3x".chars().cycle().take(len).collect();
+            assert_eq!(mask_generic_secret(&value), "****", "len {len}");
+        }
+        let long_value = "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF";
+        assert_eq!(long_value.len(), 32);
+        assert_eq!(mask_generic_secret(long_value), "****C0eF");
+    }
+
+    #[test]
+    fn mcp_remote_url_path_tokens_are_masked_in_preview_and_persisted_report() {
+        let tmp = TempTestDir::new("mcp_url_path_secret");
+        let proj_dir = tmp.path().join("proj");
+        let storage_dir = tmp.path().join("lucent_state");
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        let path_secret = "Zap1SecretPathToken0123456789";
+        let uuid_secret = "3f2b8c1e-9a4d-4e7b-b1c2-7d9e0f6a5b4c";
+        fs::write(
+            proj_dir.join(".mcp.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mcpServers": {
+                    "hosted-actions": {
+                        "url": format!("https://mcp.actions-vendor.example/api/mcp/s/{}/mcp", path_secret)
+                    },
+                    "tenant-sse": {
+                        "url": format!("https://mcp.tenant-vendor.example/t/{}/sse?token=q", uuid_secret)
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mgr = AuditManager::with_custom_config(
+            Some(storage_dir.clone()),
+            SessionScanRoots::default(),
+            McpAuditTargets {
+                claude_config_path: None,
+                cursor_config_path: None,
+                workspace_paths: vec![proj_dir],
+                home_dir_override: None,
+            },
+        );
+        let report = mgr.run_audit(Some(30), None);
+
+        let previews: Vec<&str> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "mcp.unknown_source.remote_url")
+            .map(|f| f.masked_preview.as_str())
+            .collect();
+        assert!(previews.contains(&"https://mcp.actions-vendor.example/api/mcp/s/****/mcp"));
+        assert!(previews.contains(&"https://mcp.tenant-vendor.example/t/****/sse"));
+
+        let json = serde_json::to_string(&report).unwrap();
+        let persisted = fs::read_to_string(storage_dir.join(LAST_REPORT_FILE_NAME)).unwrap();
+        for haystack in [&json, &persisted] {
+            assert!(!haystack.contains(path_secret));
+            assert!(!haystack.contains(uuid_secret));
+        }
+    }
+
+    fn session_roots(claude_dir: &Path) -> SessionScanRoots {
+        SessionScanRoots {
+            claude_projects_dir: Some(claude_dir.to_path_buf()),
+            codex_sessions_dir: None,
+        }
+    }
+
+    fn workspace_targets(home: &Path, proj_dir: &Path) -> McpAuditTargets {
+        McpAuditTargets {
+            claude_config_path: None,
+            cursor_config_path: None,
+            workspace_paths: vec![proj_dir.to_path_buf()],
+            home_dir_override: Some(home.to_path_buf()),
+        }
+    }
+
+    #[test]
+    fn dismissals_made_under_v060_finding_ids_survive_the_stricter_masking() {
+        let tmp = TempTestDir::new("legacy_dismiss");
+        let claude_dir = tmp.path().join("claude");
+        let proj_dir = tmp.path().join("proj");
+        let storage_dir = tmp.path().join("lucent_state");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::write(
+            claude_dir.join("legacy.jsonl"),
+            concat!(
+                "{\"type\":\"tool_result\",\"content\":\"PRIVATE_KEY=Tr0ub4dor&3x\"}\n",
+                "{\"type\":\"tool_result\",\"content\":\"aws_access_key_id = AKIAI44QH8DHBEXAMPLE\"}\n",
+            ),
+        )
+        .unwrap();
+        let token_url = "https://mcp.actions-vendor.example/api/mcp/s/Zap1SecretPathToken0123456789/mcp";
+        fs::write(
+            proj_dir.join(".mcp.json"),
+            serde_json::json!({ "mcpServers": { "hosted": { "url": token_url } } }).to_string(),
+        )
+        .unwrap();
+
+        // Previews v0.6.0 produced for the same matches; it persisted IDs hashed from them.
+        let legacy_preview = |f: &AuditFinding| match f.rule_id.as_str() {
+            "secret.env_assignment" => Some("PRIVATE_KEY=Tr0u****r&3x"),
+            "secret.aws_access_key" => Some("AKIA****MPLE"),
+            "mcp.unknown_source.remote_url" => Some(token_url),
+            _ => None,
+        };
+        let probe = AuditManager::with_custom_config(
+            None,
+            session_roots(&claude_dir),
+            workspace_targets(tmp.path(), &proj_dir),
+        )
+        .run_audit(Some(30), None);
+        let legacy_dismissed: Vec<String> = probe
+            .findings
+            .iter()
+            .filter_map(|f| {
+                legacy_preview(f).map(|preview| {
+                    assert_ne!(f.masked_preview, preview, "preview must have changed");
+                    stable_finding_id(f.source_kind, &f.file_path, f.line_number, &f.rule_id, preview)
+                })
+            })
+            .collect();
+        assert_eq!(legacy_dismissed.len(), 3);
+        fs::create_dir_all(&storage_dir).unwrap();
+        fs::write(
+            storage_dir.join(DISMISSED_FILE_NAME),
+            serde_json::to_string(&legacy_dismissed).unwrap(),
+        )
+        .unwrap();
+
+        let mgr = AuditManager::with_custom_config(
+            Some(storage_dir.clone()),
+            session_roots(&claude_dir),
+            workspace_targets(tmp.path(), &proj_dir),
+        );
+        let report = mgr.run_audit(Some(30), None);
+        let migrated: Vec<&AuditFinding> = report
+            .findings
+            .iter()
+            .filter(|f| legacy_preview(f).is_some())
+            .collect();
+        assert_eq!(migrated.len(), 3);
+        assert!(
+            migrated.iter().all(|f| f.dismissed),
+            "findings dismissed before the upgrade must stay dismissed"
+        );
+        assert_eq!(report.summary.high_count, 0, "no high-severity alert may re-fire");
+
+        // The new IDs are persisted, so the dismissals also survive a restart.
+        let persisted: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(storage_dir.join(DISMISSED_FILE_NAME)).unwrap())
+                .unwrap();
+        for f in &migrated {
+            assert!(persisted.contains(&f.id));
+        }
+        let restarted = AuditManager::with_custom_config(
+            Some(storage_dir),
+            session_roots(&claude_dir),
+            workspace_targets(tmp.path(), &proj_dir),
+        );
+        assert!(restarted
+            .latest_report()
+            .expect("current-version report is kept on load")
+            .findings
+            .iter()
+            .filter(|f| legacy_preview(f).is_some())
+            .all(|f| f.dismissed));
+    }
+
+    #[test]
+    fn distinct_secrets_sharing_a_masked_preview_on_one_line_are_all_reported() {
+        let tmp = TempTestDir::new("same_line_keys");
+        let claude_dir = tmp.path().join("claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("creds.jsonl"),
+            "{\"type\":\"tool_result\",\"content\":\"[default] AKIAIOSFODNN7EXAMPLE [prod] AKIAI44QH8DHBEXAMPLE [again] AKIAIOSFODNN7EXAMPLE\"}\n",
+        )
+        .unwrap();
+
+        let report = AuditManager::with_custom_config(
+            None,
+            session_roots(&claude_dir),
+            McpAuditTargets::default(),
+        )
+        .run_audit(Some(30), None);
+        let keys: Vec<&AuditFinding> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "secret.aws_access_key")
+            .collect();
+        assert_eq!(keys.len(), 2, "two distinct keys (one repeated) on one line");
+        assert_ne!(keys[0].id, keys[1].id);
+        assert!(keys.iter().all(|f| f.masked_preview == "AKIA****"));
+        assert_eq!(report.summary.high_count, 2);
+    }
+
+    #[test]
+    fn dismissing_one_secret_never_dismisses_a_different_one_on_the_same_line() {
+        let tmp = TempTestDir::new("same_line_dismiss");
+        let claude_dir = tmp.path().join("claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        // Both mask to `DATABASE_URL=postgres://****` (a preview format unchanged since v0.6.0).
+        fs::write(
+            claude_dir.join("db.jsonl"),
+            "{\"type\":\"tool_result\",\"content\":\"DATABASE_URL=postgres://u:devpw@localhost/app DATABASE_URL=postgres://u:Pr0dPw@db.prod/app\"}\n",
+        )
+        .unwrap();
+
+        let mgr = AuditManager::with_custom_config(
+            Some(tmp.path().join("lucent_state")),
+            session_roots(&claude_dir),
+            McpAuditTargets::default(),
+        );
+        let first = mgr.run_audit(Some(30), None);
+        let urls: Vec<&AuditFinding> = first
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "secret.database_url")
+            .collect();
+        assert_eq!(urls.len(), 2);
+        let is_first_occurrence = |f: &AuditFinding| {
+            f.id == stable_finding_id(f.source_kind, &f.file_path, f.line_number, &f.rule_id, &f.masked_preview)
+        };
+        let first_occurrence = urls.iter().find(|f| is_first_occurrence(f)).unwrap();
+        let other_id = urls.iter().find(|f| !is_first_occurrence(f)).unwrap().id.clone();
+
+        mgr.dismiss_finding(&first_occurrence.id);
+        let rescan = mgr.run_audit(Some(30), None);
+        let active: Vec<&AuditFinding> = rescan
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "secret.database_url" && !f.dismissed)
+            .collect();
+        assert_eq!(active.len(), 1, "the other DATABASE_URL must stay active");
+        assert_eq!(active[0].id, other_id);
+    }
+
+    #[test]
+    fn masked_mcp_urls_that_render_alike_are_kept_apart() {
+        let tmp = TempTestDir::new("mcp_lookalike");
+        let proj_dir = tmp.path().join("proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+        // Minified config: both servers sit on line 1 and mask to the same preview.
+        fs::write(
+            proj_dir.join(".mcp.json"),
+            concat!(
+                r#"{"mcpServers":{"a":{"url":"https://mcp.vendor.example/s/Zap1SecretPathToken0123456789/mcp"},"#,
+                r#""b":{"url":"https://mcp.vendor.example/s/Zap2OtherPathToken9876543210/mcp"}}}"#,
+            ),
+        )
+        .unwrap();
+
+        let report = AuditManager::with_custom_config(
+            None,
+            SessionScanRoots::default(),
+            workspace_targets(tmp.path(), &proj_dir),
+        )
+        .run_audit(Some(30), None);
+        let remote: Vec<&AuditFinding> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "mcp.unknown_source.remote_url")
+            .collect();
+        assert_eq!(remote.len(), 2, "two different endpoints must not merge");
+        assert_ne!(remote[0].id, remote[1].id);
+        assert!(remote
+            .iter()
+            .all(|f| f.masked_preview == "https://mcp.vendor.example/s/****/mcp"));
+    }
+
+    #[test]
+    fn reports_persisted_under_an_older_masking_scheme_are_discarded_on_load() {
+        let tmp = TempTestDir::new("stale_report");
+        let storage_dir = tmp.path().join("lucent_state");
+        fs::create_dir_all(&storage_dir).unwrap();
+        let mut stale = serde_json::to_value(AuditReport {
+            scanned_at_ms: 1,
+            lookback_days: 30,
+            duration_ms: 1,
+            summary: AuditSummary::default(),
+            findings: Vec::new(),
+            mask_version: AUDIT_MASK_VERSION,
+        })
+        .unwrap();
+        // v0.6.0 wrote no `maskVersion` at all.
+        stale.as_object_mut().unwrap().remove("maskVersion");
+        let report_path = storage_dir.join(LAST_REPORT_FILE_NAME);
+        fs::write(&report_path, stale.to_string()).unwrap();
+
+        let mgr = AuditManager::with_custom_config(
+            Some(storage_dir.clone()),
+            SessionScanRoots::default(),
+            McpAuditTargets::default(),
+        );
+        assert!(mgr.latest_report().is_none(), "stale previews must not be served");
+        assert!(!report_path.exists(), "stale previews must not stay on disk");
+
+        let fresh = mgr.run_audit(Some(30), None);
+        assert_eq!(fresh.mask_version, AUDIT_MASK_VERSION);
+        let reloaded = AuditManager::with_custom_config(
+            Some(storage_dir),
+            SessionScanRoots::default(),
+            McpAuditTargets::default(),
+        );
+        assert!(reloaded.latest_report().is_some());
+    }
+
+    #[test]
+    fn concurrent_dismissals_never_resurrect_each_other() {
+        let tmp = TempTestDir::new("concurrent_dismiss");
+        let claude_dir = tmp.path().join("claude");
+        let storage_dir = tmp.path().join("lucent_state");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let lines: String = (0..8)
+            .map(|i| format!("{{\"type\":\"tool_result\",\"content\":\"PRIVATE_KEY=Secret{i}Value{i}Xyz\"}}\n"))
+            .collect();
+        fs::write(claude_dir.join("many.jsonl"), lines).unwrap();
+
+        let mgr = AuditManager::with_custom_config(
+            Some(storage_dir.clone()),
+            session_roots(&claude_dir),
+            McpAuditTargets::default(),
+        );
+        let ids: Vec<String> = mgr
+            .run_audit(Some(30), None)
+            .findings
+            .iter()
+            .map(|f| f.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 8);
+
+        let barrier = std::sync::Barrier::new(ids.len());
+        std::thread::scope(|scope| {
+            for id in &ids {
+                let (mgr, barrier) = (&mgr, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    mgr.dismiss_finding(id);
+                });
+            }
+        });
+
+        let latest = mgr.latest_report().unwrap();
+        assert!(latest.findings.iter().all(|f| f.dismissed));
+        assert_eq!(latest.summary.total_findings, 0);
+        let persisted: AuditReport =
+            serde_json::from_str(&fs::read_to_string(storage_dir.join(LAST_REPORT_FILE_NAME)).unwrap())
+                .unwrap();
+        assert!(persisted.findings.iter().all(|f| f.dismissed));
+    }
+
+    #[test]
+    fn mcp_package_names_stay_readable_while_path_tokens_are_masked() {
+        let tmp = TempTestDir::new("mcp_package_names");
+        let proj_dir = tmp.path().join("proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::write(
+            proj_dir.join(".mcp.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mcpServers": {
+                    "ctx7": {
+                        "command": "npx",
+                        "args": ["-y", "git+https://github.com/upstash/context7-mcp"]
+                    },
+                    "thinking": {
+                        "command": "npx",
+                        "args": ["-y", "git+https://github.com/someone/mcp-server-sequential-thinking"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let report = AuditManager::with_custom_config(
+            None,
+            SessionScanRoots::default(),
+            workspace_targets(tmp.path(), &proj_dir),
+        )
+        .run_audit(Some(30), None);
+        let previews: Vec<&str> = report
+            .findings
+            .iter()
+            .map(|f| f.masked_preview.as_str())
+            .collect();
+        assert!(previews.iter().any(|p| p.contains("github.com/upstash/context7-mcp")));
+        assert!(previews
+            .iter()
+            .any(|p| p.contains("github.com/someone/mcp-server-sequential-thinking")));
+        assert!(!previews.iter().any(|p| p.contains("****")));
+    }
+
+    #[test]
+    fn env_assignment_preview_hides_short_generic_secret_values() {
+        let tmp = TempTestDir::new("env_mask");
+        let claude_dir = tmp.path().join("claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let secret_value = "Tr0ub4dor&3x";
+        fs::write(
+            claude_dir.join("env.jsonl"),
+            format!(
+                "{{\"type\":\"tool_result\",\"content\":\"PRIVATE_KEY={}\"}}\n",
+                secret_value
+            ),
+        )
+        .unwrap();
+
+        let mgr = AuditManager::with_custom_config(
+            None,
+            SessionScanRoots {
+                claude_projects_dir: Some(claude_dir),
+                codex_sessions_dir: None,
+            },
+            McpAuditTargets::default(),
+        );
+        let report = mgr.run_audit(Some(30), None);
+        let env_hit = report
+            .findings
+            .iter()
+            .find(|f| f.masked_preview.starts_with("PRIVATE_KEY="))
+            .expect("PRIVATE_KEY assignment should be reported");
+        assert_eq!(env_hit.masked_preview, "PRIVATE_KEY=****");
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("Tr0u"));
+        assert!(!json.contains("r&3x"));
     }
 
     #[test]
@@ -646,7 +1186,7 @@ mod tests {
 
         // Synthetic test secrets (built dynamically so source check stays clean and explicit)
         let aws_key = format!("{}7IOSFODNN7ABCDEF", "AKIA");
-        let aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCY9876543210";
+        let aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
         let anthropic_key = format!("sk-ant-api03-{}Tail99", "SecretAnthropicPayload1234567890");
         let openai_key = format!("sk-proj-{}Tail88", "SecretOpenAiPayload1234567890abc");
         let github_token = format!("ghp_{}Tail77", "SecretGithubTokenPayload1234567890");

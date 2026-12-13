@@ -8,6 +8,7 @@ import type {
   ProcessNode,
   RoutingProvider,
 } from "../types/monitor";
+import { isAppActionBusy, resolveRestoreActions } from "../utils/appControls";
 import type { Locale } from "../utils/i18n";
 import { DataFlowGraph, type FlowFilter } from "./DataFlowGraph";
 import { PipelineBlockStrip } from "./PipelineBlockStrip";
@@ -173,60 +174,12 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
 
   const hasAutoResumeCountdown =
     app.autoResumeRemainingSecs != null && app.autoResumeRemainingSecs > 0;
-  const primaryBlock = app.pipelineBlocks[0] ?? null;
-  const restoreActionKey = primaryBlock
-    ? `blockWholePipeline:${primaryBlock.id}`
-    : app.pids[0] !== undefined
-      ? `processStop:${app.pids[0]}`
-      : "";
-  const isRestoreBusy =
-    restoreActionKey !== "" && busyActionKey === restoreActionKey;
+  const isRestoreBusy = isAppActionBusy(app, busyActionKey);
 
-  const handleImmediateRestore = () => {
-    if (primaryBlock?.blocked) {
-      void onControlHop({
-        kind: "blockWholePipeline",
-        targetId: primaryBlock.id,
-        appGroupId: app.id,
-        enable: false,
-      });
-      return;
-    }
-    const pausedDockerHop = app.pipelineBlocks
-      .flatMap((b) => b.hops)
-      .find(
-        (h) =>
-          h.kind === "dockerContainer" && h.blockedOrPaused && h.containerId
-      );
-    if (pausedDockerHop?.containerId) {
-      void onControlHop({
-        kind: "dockerPause",
-        targetId: pausedDockerHop.containerId,
-        appGroupId: app.id,
-        enable: false,
-      });
-      return;
-    }
-    const stoppedPid =
-      appProcesses.find((p) => p.stopped)?.pid ??
-      app.pipelineBlocks
-        .flatMap((b) => b.hops)
-        .find((h) => h.blockedOrPaused && h.pid !== null)?.pid ??
-      app.pids[0];
-    if (stoppedPid !== undefined && stoppedPid !== null) {
-      void onControlHop({
-        kind: "processStop",
-        targetId: String(stoppedPid),
-        appGroupId: app.id,
-        enable: false,
-      });
-    } else if (primaryBlock) {
-      void onControlHop({
-        kind: "blockWholePipeline",
-        targetId: primaryBlock.id,
-        appGroupId: app.id,
-        enable: false,
-      });
+  const handleImmediateRestore = async () => {
+    // All processes, not just this app's: a frozen relay hop can belong to another group.
+    for (const action of resolveRestoreActions(app, processes)) {
+      await onControlHop(action);
     }
   };
 
@@ -261,7 +214,7 @@ export const AppDetailView: React.FC<AppDetailViewProps> = ({
                 <button
                   type="button"
                   disabled={isRestoreBusy}
-                  onClick={handleImmediateRestore}
+                  onClick={() => void handleImmediateRestore()}
                   className="rounded-full border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 disabled:opacity-50"
                 >
                   {isRestoreBusy ? "..." : isEn ? "Resume Now" : "立即恢复"}
